@@ -371,8 +371,9 @@ ${lessons.slice(-4000) || "(none)"}
 
 Process: read the relevant code first, make the change, add or update tests that prove it, then run the project's checks with exactly this command, on its own (nothing chained before or after it): bash ${checksPath}
 Fix failures you caused. Don't commit (the loop commits for you). Don't weaken or delete existing tests to make them pass.
+Some projects forbid you from running commands like python, pytest or shell scripts. If running the checks (or tests) is refused, that is expected: don't work around it, and don't report it as a blocker. Finish the change carefully and set done=true; the loop runs the checks itself right after you, sandboxed, and sends you any failures to fix.
 ${RULES}
-If you can't finish because you need something only Jonathan can give (a credential, a permission, a product decision), set done=false and explain it in "blocker".
+If you can't finish because you need something only Jonathan can give (a credential, a product decision), set done=false and explain it in "blocker". Not being allowed to run the checks is never a blocker.
 Reply with the JSON only.`;
 }
 function reviewPrompt(item, diffText, checksSummary) {
