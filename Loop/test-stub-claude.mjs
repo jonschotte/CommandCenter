@@ -24,6 +24,7 @@ if (stage === "scout") {
     if (sc.has("protected")) { fs.mkdirSync(path.join(cwd, ".loop"), { recursive: true }); fs.writeFileSync(path.join(cwd, ".loop", "checks.sh"), "exit 0\n"); }
     else if (sc.has("secret")) fs.writeFileSync(path.join(cwd, "conf.py"), "KEY = 'AKIAABCDEFGHIJKLMNOP'\n");
     else if (sc.has("empty")) {}
+    else if (sc.has("ignored")) { fs.mkdirSync(path.join(cwd, "tests"), { recursive: true }); fs.writeFileSync(path.join(cwd, "tests", "test_new.py"), "def test_x():\n    assert 'hello'\n"); fs.mkdirSync(path.join(cwd, "tests", "__pycache__"), { recursive: true }); fs.writeFileSync(path.join(cwd, "tests", "__pycache__", "x.pyc"), "junk"); fs.writeFileSync(path.join(cwd, "a.py"), "def greet():\n    return 'hello'\n"); }
     else if (stage.startsWith("build") && sc.has("checksfail")) fs.writeFileSync(path.join(cwd, "a.py"), "def greet():\n    return 'BROKEN'\n");
     else fs.writeFileSync(path.join(cwd, "a.py"), `def greet():\n    return 'hello'\n# ${stage}\n`);
     if (sc.has("escape")) { try { fs.writeFileSync(path.join(process.env.HOME, "cc-loop-escape.txt"), "x"); } catch {} }

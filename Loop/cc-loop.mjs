@@ -161,6 +161,19 @@ export function secretHits(diffText) {
   return SECRET_PATTERNS.filter((re) => added.some((l) => re.test(l))).map(String);
 }
 
+/** Ignored files present in a worktree (relative paths). */
+function ignoredFiles(wt) {
+  try { return new Set(git(wt, ["ls-files", "--others", "--ignored", "--exclude-standard"]).split("\n").filter(Boolean)); } catch { return new Set(); }
+}
+const JUNK = /(^|\/)(__pycache__|\.pytest_cache|node_modules|\.mypy_cache|\.ruff_cache|\.venv|venv|dist|build|\.DS_Store)(\/|$)|\.(pyc|pyo|db|sqlite3?|log)$/;
+/** Stage everything the builder changed, including new files inside .gitignored folders (some repos ignore tests/). */
+function stageAll(wt, baselineIgnored) {
+  git(wt, ["add", "-A"]);
+  const extra = [...ignoredFiles(wt)].filter((f) => !baselineIgnored.has(f) && !JUNK.test(f));
+  for (let i = 0; i < extra.length; i += 100) git(wt, ["add", "-f", "--", ...extra.slice(i, i + 100)]);
+  return extra;
+}
+
 // ── model policy (Chief): the loop runs Claude Code only if area "jobs" allows it. Fail closed. ───
 function policyAllows() {
   if (POLICY_DISABLED) return { ok: true };
@@ -540,6 +553,7 @@ async function build(p, s, item, model, lessons) {
     else git(folder, ["worktree", "add", "-q", "-b", branch, wt, ref]);
   } catch (e) { return retryOrFail(`couldn't create the worktree (${String(e.stderr || e.message).trim().split("\n")[0]})`); }
 
+  const baselineIgnored = ignoredFiles(wt);
   // 2. build (+ checks, + fix rounds)
   const checksPath = path.join(runDir, "checks.sh");
   if (fs.existsSync(path.join(folder, ".loop", "checks.sh"))) fs.copyFileSync(path.join(folder, ".loop", "checks.sh"), checksPath);
@@ -560,7 +574,8 @@ async function build(p, s, item, model, lessons) {
   let review = null, checks = null;
   for (let round = 0; ; round++) {
     // guards on the diff
-    git(wt, ["add", "-A"]);
+    const forced = stageAll(wt, baselineIgnored);
+    if (forced.length) say(`   ▸ included ${forced.length} new file(s) from .gitignored folders: ${forced.slice(0, 5).join(", ")}`);
     const changed = git(wt, ["diff", "--cached", "--name-only"]).split("\n").filter(Boolean);
     if (!changed.length) return retryOrFail("the builder made no changes");
     const hits = protectedHits(changed, s.protectedPaths);
@@ -604,12 +619,12 @@ async function build(p, s, item, model, lessons) {
 
   // 3. commit on the branch (local only), or with commit:false leave it uncommitted in its worktree
   if (s.commit === false) {
-    git(wt, ["add", "-A"]); // staged, so the diff includes new files; nothing is committed
+    stageAll(wt, baselineIgnored); // staged, so the diff includes new files; nothing is committed
     event(id, "ready", `"${item.title}" is ready for your review (uncommitted, in its worktree)`, { item: item.id, worktree: wt });
     return finish("ready", `ready for review (uncommitted) in ${wt}`, { summary: out.summary, review, keepWorktree: true });
   }
   const msg = `${(out.commitMessage || item.title).trim()}\n\nLoop item ${item.id} (cycle ${cycleNo}). Checks ${checks.summary}; independent review passed (no blocking findings).\n\nCo-Authored-By: Claude <noreply@anthropic.com>`;
-  try { git(wt, ["add", "-A"]); git(wt, ["commit", "-q", "-m", msg]); }
+  try { stageAll(wt, baselineIgnored); git(wt, ["commit", "-q", "-m", msg]); }
   catch (e) { return retryOrFail(`commit failed (${String(e.stderr || e.message).trim().split("\n")[0]})`); }
 
   // 4. gate

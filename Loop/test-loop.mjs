@@ -210,6 +210,18 @@ ok(L.secretHits("+KEY='AKIAABCDEFGHIJKLMNOP'\n").length === 1 && L.secretHits("-
   ok(!fs.existsSync(x.worktree) && g(d, "worktree", "list").split("\n").length === 1, "nocommit: discard removes worktree");
 }
 
+// 12. new files in a .gitignored folder are included; junk isn't
+{
+  const { d, id } = setup("ignored", { commit: false });
+  fs.writeFileSync(path.join(d, ".gitignore"), "tests/\n"); g(d, "add", ".gitignore"); g(d, "commit", "-qm", "ignore tests");
+  const it = json("add", id, "Add a test").added;
+  scen("ignored"); json("cycle", id);
+  const x = items(id).find((i) => i.id === it.id);
+  const diff = cli("diff", id, x.id).out;
+  ok(x.status === "ready" && diff.includes("tests/test_new.py"), "ignored-folder test file included");
+  ok(!diff.includes("__pycache__"), "junk in ignored folder skipped");
+}
+
 try { fs.rmSync(path.join(os.homedir(), "cc-loop-escape.txt"), { force: true }); } catch {}
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${pass}/${pass + failN} passed`);
