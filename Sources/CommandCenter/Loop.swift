@@ -277,6 +277,19 @@ final class LoopStore: ObservableObject {
         }
     }
 
+    /// Runs the project's app on localhost (sandboxed) in its own terminal and opens the browser when it's up.
+    func startPreview(_ p: LoopProject, item: LoopItem?) {
+        guard let store = SessionStore.shared, let node = nodePath else { message = "Node.js wasn't found; can't start a preview."; return }
+        var cmd = "\(shellQuote(node)) \(shellQuote(scriptPath)) preview \(shellQuote(p.id))"
+        if let item { cmd += " " + shellQuote(item.id) }
+        cmd += " --open"
+        let name = "Preview · " + (item.map { String($0.title.prefix(32)) } ?? "\(p.name) (base)")
+        let s = store.launch(LaunchSpec(name: name, directory: p.folder, kind: .custom, model: "", modelLabel: "", command: cmd))
+        let groups = GroupStore.shared
+        let g = groups.groups.first(where: { $0.name == "Loop" }) ?? groups.create("Loop")
+        groups.assign(GroupKey.of(s), to: g)
+    }
+
     // MARK: notifications
 
     private func checkEvents() {
@@ -470,6 +483,9 @@ struct LoopProjectView: View {
                 Button("Reveal .loop Folder") { reveal(p.folder + "/.loop") }
                 Button("Reveal Run Logs") { reveal(LoopStore.root + "/p/\(id)/runs") }
                 Divider()
+                if settings["preview"] is CCJSON {
+                    Button("Preview Base Branch on localhost") { loop.startPreview(p, item: nil) }
+                }
                 Button("Test Checks Now") {
                     loop.message = "Running .loop/checks.sh in a sandboxed worktree…"
                     loop.perform(["checks", id], project: id) { r in
@@ -536,6 +552,10 @@ struct LoopProjectView: View {
                         ForEach(it.reviewFindings, id: \.self) { f in Text("• " + f).font(.caption).foregroundStyle(.tertiary) }
                         HStack {
                             Button("View Diff") { showDiff(it) }
+                            if settings["preview"] is CCJSON {
+                                Button("Preview on localhost") { loop.startPreview(p, item: it) }
+                                    .help("Runs the app from this change on localhost, sandboxed: local test database, no network but localhost. Ctrl-C in its terminal stops it.")
+                            }
                             if let wt = it.worktree {
                                 Button("Open Worktree") { reveal(wt) }.buttonStyle(.borderedProminent).help(wt)
                                 Button("Terminal Here") {

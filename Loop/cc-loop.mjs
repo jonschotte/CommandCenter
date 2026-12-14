@@ -114,6 +114,7 @@ export const DEFAULTS = {
   reviewModel: null,
   gate: "local",               // local: branch waits for Jonathan's click · pr: push + draft PR automatically
   commit: true,                // false: never commit; a finished change stays uncommitted in its own worktree
+  preview: null,               // {setup?, command, env?}: shell strings; $PORT, $WORKTREE, $LOOP_FILES, $PREVIEW_PASSWORD set
   protectedPaths: [".loop/**", ".env", ".env.*", "**/.env", "**/*.pem", "**/*.key", ".git/**", ".github/workflows/**"],
 };
 export function settings(folder) {
@@ -714,6 +715,72 @@ async function runForever(p) {
   } finally { stop(); }
 }
 
+// ── local preview ───────────────────────────────────────────────────────────────────────────────
+/** Runs the project's app from a change's worktree (or a fresh worktree of the base branch) on a free localhost
+ *  port, sandboxed like the checks: writes only in the worktree and temp, no network but localhost. */
+async function preview(p, itemId, openBrowser) {
+  const s = settings(p.folder);
+  if (!s.preview?.command) fail('no preview configured: add "preview": {"command": "…$PORT…"} to .loop/loop.json', 2);
+  let wt, temp = false, label = "base branch";
+  if (itemId) {
+    const it = loadBacklog(p.id).items.find((x) => x.id === itemId || x.id === `i-${itemId}`);
+    if (!it) fail(`no item ${itemId}`, 2);
+    label = it.title;
+    if (it.worktree && fs.existsSync(it.worktree)) wt = it.worktree;
+    else if (it.branch) { wt = path.join(files(p.id).worktrees, `preview-${shortId()}`); temp = true; git(p.folder, ["worktree", "add", "-q", "--detach", wt, it.branch]); }
+    else fail("that item has no change to preview", 2);
+  } else { wt = path.join(files(p.id).worktrees, `preview-${shortId()}`); temp = true; git(p.folder, ["worktree", "add", "-q", "--detach", wt, baseRef(p.folder, s.baseBranch)]); }
+  const runDir = path.join(pdir(p.id), "preview", shortId()); ensureDir(runDir);
+  const loopFiles = path.join(runDir, "loop"); ensureDir(loopFiles);
+  for (const f of fs.readdirSync(path.join(p.folder, ".loop"))) { try { fs.copyFileSync(path.join(p.folder, ".loop", f), path.join(loopFiles, f)); } catch {} } // snapshot
+  const port = await new Promise((res) => { const srv = require_net().createServer(); srv.listen(0, "127.0.0.1", () => { const pt = srv.address().port; srv.close(() => res(pt)); }); });
+  const password = crypto.randomBytes(6).toString("base64url");
+  const env = { HOME, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${path.dirname(process.execPath)}`, LANG: "en_US.UTF-8", ...(s.preview.env || {}),
+    PORT: String(port), WORKTREE: fs.realpathSync(wt), LOOP_FILES: loopFiles, PREVIEW_PASSWORD: password, PYTHONDONTWRITEBYTECODE: "1" };
+  const prof = checksProfile(runDir, false);
+  const sb = (cmd) => ["-f", prof, "-D", `WT=${fs.realpathSync(wt)}`, "-D", `CACHE=${fs.realpathSync(runDir)}`, "/bin/bash", "-c", cmd];
+  const cleanup = () => { if (temp) { try { git(p.folder, ["worktree", "remove", "--force", wt]); } catch {} } try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} };
+  say(`Preview of ${p.name}: ${label}`);
+  say(`worktree ${wt}`);
+  say("sandboxed: writes only inside that worktree and temp; network to localhost only (no AWS, no internet)");
+  if (s.preview.setup) {
+    say("setting up…");
+    const r = spawnSyncLike("/usr/bin/sandbox-exec", sb(s.preview.setup), { cwd: wt, env });
+    if (r !== 0) { cleanup(); fail(`preview setup failed (exit ${r})`); }
+  }
+  const child = spawn("/usr/bin/sandbox-exec", sb(s.preview.command), { cwd: wt, env, stdio: "inherit", detached: true });
+  const stop = () => { try { process.kill(-child.pid, "SIGTERM"); } catch {} };
+  for (const sgn of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sgn, () => { say(`stopping (${sgn})`); stop(); });
+  const url = `http://127.0.0.1:${port}/`;
+  let closed = false;
+  (async () => {
+    for (let i = 0; i < 120 && !closed; i++) {
+      await sleep(1000);
+      if (closed) return;
+      const up = await new Promise((res) => { const c = require_net().connect(port, "127.0.0.1", () => { c.end(); res(true); }); c.on("error", () => res(false)); });
+      if (up) {
+        say(`▶ ready: ${url}   (Ctrl-C stops the preview)`);
+        writeAtomic(path.join(pdir(p.id), "preview.json"), { url, item: itemId || null, pid: process.pid, startedAt: now() });
+        if (openBrowser) spawn("/usr/bin/open", [url], { stdio: "ignore", detached: true }).unref();
+        return;
+      }
+    }
+    if (!closed) say("the app didn't start listening within 2 minutes");
+  })();
+  const [code, sig] = await new Promise((res) => child.on("close", (c, sg) => res([c, sg])));
+  closed = true;
+  if (code) say(`the app exited with code ${code}`); else if (sig) say(`the app stopped (${sig})`);
+  try { const pj = readJSON(path.join(pdir(p.id), "preview.json"), null); if (pj?.pid === process.pid) fs.rmSync(path.join(pdir(p.id), "preview.json")); } catch {}
+  cleanup();
+  say("preview stopped");
+  process.exit(0);
+}
+import net from "node:net";
+function require_net() { return net; }
+function spawnSyncLike(cmd, args, opts) {
+  try { execFileSync(cmd, args, { ...opts, stdio: "inherit" }); return 0; } catch (e) { return e.status ?? 1; }
+}
+
 // ── CLI ─────────────────────────────────────────────────────────────────────────────────────────
 function scaffold(folder, name) {
   const dir = path.join(folder, ".loop");
@@ -850,6 +917,7 @@ async function main(argv) {
         return print({ pass: r.pass, summary: r.summary, log: path.join(runDir, "checks.log"), tail: r.tail.slice(-2500) });
       } finally { try { git(p.folder, ["worktree", "remove", "--force", wt]); } catch {} }
     }
+    case "preview": return preview(findProject(pos[0]), pos[1], !!flags.open);
     case "self": return console.log(SELF);
     default:
       console.log(`cc-loop — Command Center Loop mode
@@ -860,6 +928,7 @@ async function main(argv) {
   cycle <project>                   one cycle in the foreground
   add <project> <title> [--detail D --kind K --size S|M|L --risk R --priority N --source jonathan|chief]
   approve|reject|park|answer|discard|merged <project> <item> [...]
+  preview <project> [item] [--open] run the app on localhost from a change (or the base branch), sandboxed
   checks <project>                  try .loop/checks.sh exactly as the loop runs it (sandboxed, fresh worktree)
   diff <project> <item> | events <project> | remove <project>
   ship <project> <item> --confirm   push + draft PR (Jonathan's click only)`);

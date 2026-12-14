@@ -55,6 +55,12 @@ Nothing is pushed or merged unless you click **Push & Open PR…** (draft PR) or
 It stops building while `maxPendingReview` changes wait, pauses itself after repeated failures, honors a daily budget
 (Claude Code's API-equivalent estimate), and obeys Chief's model policy (area `jobs` must allow Claude Code).
 
+- **Preview on localhost** (on a ready change, or the base branch from the ⋯ menu): runs the app from that worktree on a
+  free localhost port in its own terminal, sandboxed like the checks (writes only in the worktree, network to localhost
+  only), and opens the browser. Configure with `"preview": {"setup"?, "command", "env"?}` in `loop.json`; `$PORT`,
+  `$WORKTREE`, `$LOOP_FILES` (snapshot of `.loop/`) and `$PREVIEW_PASSWORD` are set. Ctrl-C stops it.
+- `"commit": false` in `loop.json`: the loop never commits or branches; a finished change stays uncommitted in its own
+  worktree (Open Worktree / Terminal Here / Preview / Discard).
 - Engine: `Loop/cc-loop.mjs` (zero-dependency Node, bundled at `Contents/Resources/loop/`, shim `~/.local/bin/cc-loop`).
   It is the only writer of `~/.commandcenter/loop/`. Tests: `node Loop/test-loop.mjs` (stand-in Claude, no cost).
 - Runner: one terminal per enabled project in the **Loop** group (`cc-loop run <id>`); the app restarts it if it dies.
