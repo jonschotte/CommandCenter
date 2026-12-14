@@ -71,6 +71,9 @@ final class ModelManager: ObservableObject {
         didSet { UserDefaults.standard.set(exposeOnNetwork, forKey: "exposeOnNetwork") }
     }
     private(set) var serverProcess: Process?
+    private var gateway: ApiGateway?
+    /// Key other devices must send. Created the first time network access is used.
+    @Published var apiKey: String? = ApiKeyStore.load()
 
     // Chat
     @Published var endpoints: [Endpoint] = []
@@ -236,9 +239,24 @@ final class ModelManager: ObservableObject {
             port = free
             note = "Port \(taken) is already used by another app, so the server is using \(free). Update apps that point at the old port."
         }
+        // On the network, the model server listens privately and a key-checking gateway takes the public port.
+        var serverPort = port
+        if exposeOnNetwork {
+            guard let backend = (port + 1000...port + 1100).first(where: Self.portIsFree) else {
+                serverState = .failed("no free private port for the model server"); return
+            }
+            serverPort = backend
+            let key = ApiKeyStore.ensure()
+            apiKey = key
+            let g = ApiGateway(backendPort: UInt16(backend), key: key)
+            do { try g.start(port: UInt16(port)) } catch {
+                serverState = .failed("couldn't open port \(port): \(error.localizedDescription)"); return
+            }
+            gateway = g
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Self.venvBin + "/mlx_lm.server")
-        p.arguments = ["--model", model.path, "--host", exposeOnNetwork ? "0.0.0.0" : "127.0.0.1", "--port", String(port)]
+        p.arguments = ["--model", model.path, "--host", "127.0.0.1", "--port", String(serverPort)]
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
         env["HF_HUB_OFFLINE"] = "1"
@@ -258,10 +276,14 @@ final class ModelManager: ObservableObject {
                 self.serverState = proc.terminationStatus == 0 || proc.terminationReason == .uncaughtSignal
                     ? .stopped : .failed("exit code \(proc.terminationStatus) — see log")
                 self.serverProcess = nil
+                self.gateway?.stop(); self.gateway = nil
                 self.probeEndpoints()
             }
         }
         serverLog = (note.map { ["⚠︎ " + $0] } ?? []) + ["$ mlx_lm.server " + p.arguments!.joined(separator: " ")]
+        if gateway != nil {
+            serverLog.append("Network access on: port \(port) is open to other devices and needs the API key. Requests from this Mac don't.")
+        }
         do {
             try p.run()
             serverProcess = p
@@ -269,13 +291,23 @@ final class ModelManager: ObservableObject {
             serverState = .starting
             waitForServer()
         } catch {
+            gateway?.stop(); gateway = nil
             serverState = .failed(error.localizedDescription)
         }
+    }
+
+    /// Replaces the API key. Devices using the old key stop working right away.
+    func regenerateApiKey() {
+        let k = ApiKeyStore.generate()
+        ApiKeyStore.save(k)
+        apiKey = k
+        gateway?.setKey(k)
     }
 
     func stopServer() {
         if let p = serverProcess, p.isRunning { p.terminate() }
         serverProcess = nil
+        gateway?.stop(); gateway = nil
         serverState = .stopped
     }
 

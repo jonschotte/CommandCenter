@@ -15,6 +15,7 @@ struct ExternalSessionView: View {
     @State private var lastChange = Date.distantPast
     @State private var followTail = true
     @FocusState private var inputFocused: Bool
+    @State private var pasteMonitor: Any?
 
     private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -61,7 +62,8 @@ struct ExternalSessionView: View {
             }
         }
         .onReceive(poll) { _ in refresh(agent, host: host) }
-        .onAppear { refresh(agent, host: host); inputFocused = true }
+        .onAppear { refresh(agent, host: host); inputFocused = true; installPasteMonitor() }
+        .onDisappear { if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil } }
         .onChange(of: pid) { _, _ in text = ""; error = nil; refresh(agent, host: host) }
         .navigationTitle("\(agent.name) · \((agent.cwd as NSString).lastPathComponent)")
         .moveHereDialog(agent: $confirmMove)
@@ -132,6 +134,11 @@ struct ExternalSessionView: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
                     .focused($inputFocused)
                     .onSubmit { send(agent, host: host) }
+                    .dropDestination(for: URL.self) { urls, _ in
+                        let files = urls.filter(\.isFileURL)
+                        guard !files.isEmpty else { return false }
+                        insertPaths(files.map(\.path)); return true
+                    }
                 Button("Send") { send(agent, host: host) }.keyboardShortcut(.return, modifiers: .command)
             }
             HStack(spacing: 6) {
@@ -167,10 +174,44 @@ struct ExternalSessionView: View {
         let t = input
         guard !t.isEmpty else { return }
         input = ""
+        // The text reaches the tab in one burst ending in Return. Claude Code takes a longer burst (or one
+        // holding a file path) as a paste, so that Return only adds a new line. A second Return a moment
+        // later submits it; after a short message that already went through, the extra Return does nothing.
+        let needsSecondReturn = true
         TerminalBridge.send(host, tty: agent.tty, text: t) { r in
             handle(r)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { refresh(agent, host: host) }
+            if needsSecondReturn, case .success = r {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    TerminalBridge.send(host, tty: agent.tty, text: "") { handle($0) }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (needsSecondReturn ? 1.2 : 0.3)) { refresh(agent, host: host) }
         }
+    }
+
+    /// ⌘V with a picture on the clipboard: the text box can't hold an image, so the picture is saved to
+    /// ~/.commandcenter/pastes and its path goes into the box, ready to send with your message. Claude
+    /// opens the file from the path. Copied image files (Finder) go in as their paths. Text pastes as usual.
+    /// (The ⌃V button instead has Claude attach the clipboard image directly; that needs Accessibility.)
+    private func installPasteMonitor() {
+        guard pasteMonitor == nil else { return }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers == "v",
+                  store.selection == .external(pid), NSApp.keyWindow?.attachedSheet == nil else { return event }
+            let pb = NSPasteboard.general
+            guard pb.string(forType: .string) == nil || !ImageAttach.fileURLs(pb).isEmpty else { return event }
+            let paths = ImageAttach.imagePaths(pb, includeAllFiles: true)
+            guard !paths.isEmpty else { return event }
+            insertPaths(paths)
+            return nil
+        }
+    }
+
+    private func insertPaths(_ paths: [String]) {
+        let typed = paths.map(ImageAttach.shellEscaped).joined(separator: " ")
+        input += (input.isEmpty || input.hasSuffix(" ") ? "" : " ") + typed + " "
+        inputFocused = true
     }
 
     private func handle(_ r: Result<String, BridgeError>) {

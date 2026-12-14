@@ -55,6 +55,35 @@ enum ImageAttach {
         return []
     }
 
+    /// ⌘V with an image (or copied files) on the clipboard types the file path(s), the way dropping a file
+    /// into Terminal does. Claude Code turns an image path into an attachment ("[Image #1]").
+    /// Returns false when the clipboard holds ordinary text, so the caller pastes it as usual.
+    static func pasteFiles(into tv: TerminalView) -> Bool {
+        let pb = NSPasteboard.general
+        guard pb.string(forType: .string) == nil || !fileURLs(pb).isEmpty else { return false }
+        let paths = imagePaths(pb, includeAllFiles: true)
+        guard !paths.isEmpty else { return false }
+        type(paths, into: tv)
+        return true
+    }
+
+    static func registerDrops(_ tv: TerminalView) { tv.registerForDraggedTypes([.fileURL, .png, .tiff]) }
+
+    static func drop(_ sender: NSDraggingInfo, into tv: TerminalView) -> Bool {
+        let paths = imagePaths(sender.draggingPasteboard, includeAllFiles: true)
+        guard !paths.isEmpty else { return false }
+        type(paths, into: tv)
+        return true
+    }
+
+    private static func type(_ paths: [String], into tv: TerminalView) {
+        // Sent as a bracketed paste when the program asks for it, like a real paste/drop.
+        var text = paths.map(shellEscaped).joined(separator: " ") + " "
+        if tv.getTerminal().bracketedPasteMode { text = "\u{1B}[200~" + text + "\u{1B}[201~" }
+        tv.send(data: Array(text.utf8)[...])
+        tv.window?.makeFirstResponder(tv)
+    }
+
     /// Downscales to at most 1568 px on the long side and encodes as JPEG, for sending to a model.
     static func jpegForModel(_ data: Data) -> Data? {
         guard let img = NSImage(data: data), let src = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }

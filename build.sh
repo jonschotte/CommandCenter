@@ -21,7 +21,7 @@ cc -O2 -Wall -o build/cc-keeper Keeper/cc-keeper.c
 echo "▶ Building Command Center…"
 swiftc -O -parse-as-library -module-name CommandCenter -target $TARGET \
   -I build -L build -lSwiftTerm \
-  -framework SwiftUI -framework AppKit -framework IOKit -framework Charts -framework UserNotifications -framework Metal -framework MetalKit -framework CoreText \
+  -framework SwiftUI -framework AppKit -framework IOKit -framework Charts -framework UserNotifications -framework Metal -framework MetalKit -framework CoreText -framework Network -framework Security \
   Sources/CommandCenter/*.swift -o build/CommandCenter
 
 APP="build/Command Center.app"
@@ -30,6 +30,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp build/CommandCenter "$APP/Contents/MacOS/CommandCenter"
 cp build/cc-keeper "$APP/Contents/MacOS/cc-keeper"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+mkdir -p "$APP/Contents/Resources/loop" && cp Loop/cc-loop.mjs "$APP/Contents/Resources/loop/"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

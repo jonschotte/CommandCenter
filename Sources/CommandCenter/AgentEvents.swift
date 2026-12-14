@@ -262,7 +262,9 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         let info = response.notification.request.content.userInfo
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
-            if let id = (info["session"] as? String).flatMap(UUID.init(uuidString:)) {
+            if let loop = info["loop"] as? String {
+                self.sessions?.selection = .loop(loop)
+            } else if let id = (info["session"] as? String).flatMap(UUID.init(uuidString:)) {
                 self.sessions?.selection = .session(id)
             } else if let pid = info["pid"] as? Int {
                 self.sessions?.selection = .external(pid_t(pid))

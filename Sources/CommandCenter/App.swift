@@ -32,6 +32,7 @@ struct CommandCenterApp: App {
                     models.refresh()
                     CommandCenterControlServer.shared.start()
                     ChiefHostLink.shared.start()
+                    LoopStore.shared.start()
                 }
         }
         .windowStyle(.titleBar)

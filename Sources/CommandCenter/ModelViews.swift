@@ -91,6 +91,7 @@ struct ModelsView: View {
                 TextField("Port", value: $models.port, format: .number.grouping(.never))
                     .frame(width: 70).textFieldStyle(.roundedBorder)
                 Toggle("Allow other devices on my network", isOn: $models.exposeOnNetwork).toggleStyle(.checkbox)
+                    .help("Other devices will need the API key (see API Access). This Mac never does.")
                 Spacer()
                 if models.serverProcess != nil {
                     Button("Stop", role: .destructive) { models.stopServer() }
@@ -410,6 +411,7 @@ struct APIView: View {
         let host = models.exposeOnNetwork ? (models.lanAddress ?? "127.0.0.1") : "127.0.0.1"
         let base = "http://\(host):\(models.port)/v1"
         let modelID = models.serverModel?.path ?? "<model>"
+        let keyText = models.exposeOnNetwork ? "YOUR_API_KEY" : "not-needed"
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Text("Your apps can use local models through an OpenAI-compatible API. Any OpenAI client library works. Point it at the base URL below.")
@@ -440,21 +442,22 @@ struct APIView: View {
                     Text("Network access").font(.headline)
                     Toggle("Allow other devices on my network (applies the next time the server starts)", isOn: $models.exposeOnNetwork)
                     if models.exposeOnNetwork {
-                        Label("No API key protects the server. Anyone on your network can use it. Turn this on only for trusted networks.",
-                              systemImage: "exclamationmark.shield").foregroundStyle(.orange).font(.callout)
+                        Text("Other devices must send the API key. Apps on this Mac (including 127.0.0.1) don't need it.")
+                            .foregroundStyle(.secondary).font(.callout)
+                        ApiKeyRow()
                     }
                 }
                 .padding(16).card()
 
                 CodeBlock(title: "curl", code: """
                 curl \(base)/chat/completions \\
-                  -H "Content-Type: application/json" \\
+                  -H "Content-Type: application/json" \\\(models.exposeOnNetwork ? "\n  -H \"Authorization: Bearer YOUR_API_KEY\" \\" : "")
                   -d '{"model": "\(modelID)", "messages": [{"role": "user", "content": "Hello!"}]}'
                 """)
                 CodeBlock(title: "Python (openai)", code: """
                 from openai import OpenAI
 
-                client = OpenAI(base_url="\(base)", api_key="not-needed")
+                client = OpenAI(base_url="\(base)", api_key="\(keyText)")
                 resp = client.chat.completions.create(
                     model="\(modelID)",
                     messages=[{"role": "user", "content": "Hello!"}],
@@ -464,7 +467,7 @@ struct APIView: View {
                 CodeBlock(title: "JavaScript (openai)", code: """
                 import OpenAI from "openai";
 
-                const client = new OpenAI({ baseURL: "\(base)", apiKey: "not-needed" });
+                const client = new OpenAI({ baseURL: "\(base)", apiKey: "\(keyText)" });
                 const resp = await client.chat.completions.create({
                   model: "\(modelID)",
                   messages: [{ role: "user", content: "Hello!" }],
@@ -496,5 +499,36 @@ struct CodeBlock: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
         }
         .padding(16).card()
+    }
+}
+
+/// The API key, hidden by default, with Copy and Regenerate.
+struct ApiKeyRow: View {
+    @EnvironmentObject var models: ModelManager
+    @State private var reveal = false
+    @State private var confirmRegenerate = false
+
+    var body: some View {
+        HStack {
+            Text("API key").frame(width: 70, alignment: .leading)
+            if let k = models.apiKey {
+                Text(reveal ? k : String(repeating: "•", count: 24) + k.suffix(4))
+                    .font(.system(.body, design: .monospaced)).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                Button { reveal.toggle() } label: { Image(systemName: reveal ? "eye.slash" : "eye") }
+                    .buttonStyle(.borderless).help(reveal ? "Hide" : "Show")
+                Button { copy(k) } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless).help("Copy")
+                Spacer()
+                Button("Regenerate…") { confirmRegenerate = true }
+            } else {
+                Text("Not created yet").foregroundStyle(.secondary)
+                Spacer()
+                Button("Create Key") { models.apiKey = ApiKeyStore.ensure() }
+            }
+        }
+        .confirmationDialog("Replace the API key?", isPresented: $confirmRegenerate) {
+            Button("Replace Key", role: .destructive) { models.regenerateApiKey() }
+        } message: {
+            Text("Every device using the current key stops working until you give it the new one.")
+        }
     }
 }

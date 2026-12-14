@@ -159,6 +159,14 @@ final class CommandCenterControlServer {
         let method = req["method"] as? String ?? ""
         let params = req["params"] as? CCJSON ?? [:]
         var result: Result<CCJSON, CCFailure> = .failure(CCFailure(code: "internal", message: "no result"))
+        // Loop mode runs its engine (a child process), so it stays off the main thread.
+        if method.hasPrefix("loop.") {
+            result = Result { try LoopStore.shared.control(method, params) }.mapError { ($0 as? CCFailure) ?? CCFailure(code: "internal", message: "\($0)") }
+            switch result {
+            case .success(let r): return ["id": id, "result": r]
+            case .failure(let f): return ["id": id, "error": ["code": f.code, "message": f.message]]
+            }
+        }
         // Everything touches SwiftUI/AppKit state, so it runs on the main thread.
         DispatchQueue.main.sync { result = Result { try self.dispatch(method, params) }.mapError { ($0 as? CCFailure) ?? CCFailure(code: "internal", message: "\($0)") } }
         // `send` waits a moment between the text and Enter (Claude Code treats one burst as a paste).
@@ -438,6 +446,7 @@ final class ChiefHostLink: ObservableObject {
 
 struct ChiefSessionRow: View {
     let info: ChiefSessionInfo
+    var onClose: (() -> Void)? = nil
     var body: some View {
         HStack(spacing: 8) {
             ActivityDot(activity: info.activity, size: 7)
@@ -447,6 +456,7 @@ struct ChiefSessionRow: View {
             }
             Spacer(minLength: 4)
             if info.status == "blocked" { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange) }
+            if let onClose { RowCloseButton(help: "Remove session", action: onClose) }
         }
     }
 }
@@ -564,6 +574,21 @@ final class ChiefFitView: NSView {
     }
 }
 
+/// Chief session terminal that, like in-app sessions, pastes or drops images as file paths.
+final class ChiefTerminalView: TerminalView {
+    override func paste(_ sender: Any) {
+        if !ImageAttach.pasteFiles(into: self) { super.paste(sender) }
+    }
+    private var dropRegistered = false
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if !dropRegistered { ImageAttach.registerDrops(self); dropRegistered = true }
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { ImageAttach.drop(sender, into: self) }
+}
+
 struct ChiefTerminalPane: NSViewRepresentable {
     let sessionId: String
     var cols: Int?
@@ -571,7 +596,7 @@ struct ChiefTerminalPane: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(sessionId: sessionId) }
 
     func makeNSView(context: Context) -> ChiefFitView {
-        let tv = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        let tv = ChiefTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         TerminalProfile.current.apply(to: tv)
         tv.terminalDelegate = context.coordinator
         let fit = ChiefFitView(terminal: tv)
@@ -614,7 +639,11 @@ struct ChiefTerminalPane: NSViewRepresentable {
                             let cx = ev["cursorX"] as? Int ?? 0, cy = ev["cursorY"] as? Int ?? 0
                             let summary = ev["session"] as? CCJSON
                             let cols = (summary?["cols"] as? NSNumber)?.intValue, rows = (summary?["rows"] as? NSNumber)?.intValue
-                            let text = "\u{1B}[2J\u{1B}[H" + lines.joined(separator: "\r\n") + "\u{1B}[\(cy + 1);\(cx + 1)H"
+                            // The snapshot is plain text, so the modes Claude set before we attached (full-screen
+                            // + mouse reporting) are missing. Without them the wheel scrolls this empty local view
+                            // instead of reaching Claude, which does its own scrolling.
+                            let modes = (summary?["backend"] as? String ?? "claude") == "claude" ? ClaudeModes.fullScreen + ClaudeModes.bracketedPaste : ""
+                            let text = modes + "\u{1B}[2J\u{1B}[H" + lines.joined(separator: "\r\n") + "\u{1B}[\(cy + 1);\(cx + 1)H"
                             DispatchQueue.main.async {
                                 // Match the session's size before drawing, so its lines land unwrapped.
                                 self?.fit?.setSize(cols: cols, rows: rows)

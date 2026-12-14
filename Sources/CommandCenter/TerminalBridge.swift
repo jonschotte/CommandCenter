@@ -7,12 +7,13 @@ enum TerminalBridge {
     enum Host: String { case terminal = "Terminal", iterm = "iTerm2" }
 
     enum SpecialKey: String, CaseIterable, Identifiable {
-        case escape = "Esc", ctrlC = "⌃C", up = "↑", down = "↓", shiftTab = "⇧Tab", tab = "Tab", enter = "Enter"
+        case escape = "Esc", ctrlC = "⌃C", ctrlV = "⌃V", up = "↑", down = "↓", shiftTab = "⇧Tab", tab = "Tab", enter = "Enter"
         var id: String { rawValue }
         var appleScript: String {
             switch self {
             case .escape: return "key code 53"
             case .ctrlC: return "keystroke \"c\" using control down"
+            case .ctrlV: return "keystroke \"v\" using control down"
             case .up: return "key code 126"
             case .down: return "key code 125"
             case .shiftTab: return "key code 48 using shift down"
@@ -24,6 +25,7 @@ enum TerminalBridge {
             switch self {
             case .escape: return "Escape (interrupts Claude)"
             case .ctrlC: return "Control-C"
+            case .ctrlV: return "Control-V (Claude pastes the image on the clipboard)"
             case .up: return "Up arrow"
             case .down: return "Down arrow"
             case .shiftTab: return "Shift-Tab (cycles Claude's permission mode)"

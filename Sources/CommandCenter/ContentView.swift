@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 enum SidebarItem: Hashable {
-    case dashboard, session(UUID), external(Int32), chief(String), agents, system, memory, models, chat, api
+    case dashboard, session(UUID), external(Int32), chief(String), agents, system, memory, models, chat, api, loop(String)
 }
 
 struct ContentView: View {
@@ -13,8 +13,10 @@ struct ContentView: View {
     @EnvironmentObject var events: AgentEvents
     @ObservedObject var groups = GroupStore.shared
     @ObservedObject var chief = ChiefHostLink.shared
+    @ObservedObject var loop = LoopStore.shared
     @State private var moveAgent: DetectedAgent?
     @State private var pendingChiefRemove: ChiefSessionInfo?
+    @State private var showFolderPicker = false
 
     @ViewBuilder private func sessionRow(_ s: Session) -> some View {
         SessionRow(session: s).tag(SidebarItem.session(s.id))
@@ -62,6 +64,11 @@ struct ContentView: View {
                             .help("Start Claude Code now in the current folder (⌥⌘C)")
                         Button { store.newClaude(skipPermissions: true) } label: { Label("No prompts", systemImage: "bolt.fill") }
                             .help("Start Claude Code with --dangerously-skip-permissions: it runs commands and edits files without asking (⌥⇧⌘C)")
+                        Button { showFolderPicker = true } label: { Label("In folder…", systemImage: "folder") }
+                            .help("Pick a folder, then start Claude Code there")
+                            .popover(isPresented: $showFolderPicker, arrowEdge: .bottom) {
+                                ClaudeFolderPicker(isPresented: $showFolderPicker)
+                            }
                     }
                     .labelStyle(.titleAndIcon)
                     .font(.caption.weight(.medium))
@@ -108,7 +115,7 @@ struct ContentView: View {
                 if chief.connected || !chief.sessions.isEmpty {
                     Section {
                         ForEach(chief.sessions) { c in
-                            ChiefSessionRow(info: c).tag(SidebarItem.chief(c.id))
+                            ChiefSessionRow(info: c, onClose: { pendingChiefRemove = c }).tag(SidebarItem.chief(c.id))
                                 .contextMenu {
                                     Button("Restart (resume)") { chief.perform("session.restart", id: c.id) }
                                     Button("Stop") { chief.perform("session.stop", id: c.id) }
@@ -133,6 +140,18 @@ struct ContentView: View {
                 if !ungroupedExternal.isEmpty {
                     Section("Other Terminals") {
                         ForEach(ungroupedExternal) { a in externalRow(a) }
+                    }
+                }
+                Section {
+                    ForEach(loop.projects) { p in LoopSidebarRow(project: p).tag(SidebarItem.loop(p.id)) }
+                    Button { addLoopProject(store: store) } label: {
+                        Label("Add Project…", systemImage: "plus.circle").font(.caption)
+                    }.buttonStyle(.borderless).foregroundStyle(.secondary)
+                } header: {
+                    HStack {
+                        Text("Loop")
+                        Spacer()
+                        CountBadge(count: loop.projects.reduce(0) { $0 + $1.ready + $1.needsYou + $1.proposed })
                     }
                 }
                 Section("Monitor") {
@@ -245,6 +264,7 @@ struct ContentView: View {
             if let s = store.session(id) { SessionDetailView(session: s) } else { DashboardView() }
         case .external(let pid): ExternalSessionView(pid: pid).id(pid)
         case .chief(let id): ChiefSessionView(id: id).id(id)
+        case .loop(let id): LoopProjectView(id: id).id(id)
         case .agents: AgentsView()
         case .system: SystemView()
         case .memory: MemoryView()
@@ -290,8 +310,31 @@ struct ExternalRow: View {
             if TerminalBridge.host(for: agent.host) == nil {
                 Image(systemName: "eye").font(.caption).foregroundStyle(.tertiary).help("Monitor only")
             }
+            RowCloseButton(help: TerminalBridge.host(for: agent.host) != nil ? "Close terminal tab" : "Stop agent") {
+                SessionStore.shared?.requestExternalClose(agent)
+            }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Small × at the end of a sidebar terminal row. Always visible (faint), brighter under the pointer.
+/// It only asks: every action behind it goes through that row's confirmation dialog.
+struct RowCloseButton: View {
+    let help: String
+    let action: () -> Void
+    @State private var hovering = false
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: hovering ? "xmark.circle.fill" : "xmark")
+                .font(.system(size: hovering ? 12 : 9, weight: .semibold))
+                .foregroundStyle(hovering ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -308,7 +351,6 @@ struct CountBadge: View {
 struct SessionRow: View {
     @ObservedObject var session: Session
     @ObservedObject private var groups = GroupStore.shared
-    @State private var hovering = false
     var body: some View {
         HStack(spacing: 8) {
             IconBadge(symbol: session.spec.kind.symbol, color: Theme.identity(GroupKey.of(session)), size: 22)
@@ -323,18 +365,12 @@ struct SessionRow: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 0)
-            if hovering {
-                Button { SessionStore.shared?.requestClose(session) } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain).help("Close session")
-            }
             if session.needsAttention {
                 Image(systemName: "bell.badge.fill").foregroundStyle(.orange).help("Finished work — waiting for you")
             }
+            RowCloseButton(help: "Close session") { SessionStore.shared?.requestClose(session) }
         }
         .padding(.vertical, 2)
-        .onHover { hovering = $0 }
     }
 }
 
@@ -620,7 +656,7 @@ struct NewSessionSheet: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Choose"
-        if !directory.isEmpty { panel.directoryURL = URL(fileURLWithPath: directory) }
+        panel.directoryURL = URL(fileURLWithPath: directory.isEmpty ? codeProjectsRoot : directory)
         if panel.runModal() == .OK, let url = panel.url { setDirectory(url.path) }
     }
 
@@ -638,8 +674,8 @@ struct NewSessionSheet: View {
             if p.kind == .custom { customCommand = p.command }
             if p.kind == .claude && p.command.contains("--continue") { continueLast = true }
             if !p.name.isEmpty { name = p.name }
-        } else if directory.isEmpty, let recent = store.recentDirectories.first {
-            setDirectory(recent)
+        } else if directory.isEmpty {
+            setDirectory(store.recentDirectories.first ?? store.defaultProjectsDirectory)
         }
     }
 
@@ -664,8 +700,9 @@ func claudePid(in session: Session) -> pid_t? {
     return scanner.agents.first { $0.name == "claude" && tree.contains($0.pid) }?.pid
 }
 
-func pickFolder() -> String? {
+func pickFolder(startingAt dir: String = codeProjectsRoot) -> String? {
     let panel = NSOpenPanel()
+    panel.directoryURL = URL(fileURLWithPath: dir)
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.prompt = "Start Here"

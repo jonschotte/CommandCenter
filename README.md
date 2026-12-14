@@ -41,3 +41,22 @@ SwiftTerm v1.20.0 is vendored in `Vendor/SwiftTerm` (MIT).
 | `Sources/CommandCenter/Theme.swift` | Colors, gradients, glow cards, Core Animation status pulse |
 | `Sources/CommandCenter/Models.swift` | Model discovery, mlx_lm.server control, chat client |
 | `Sources/CommandCenter/*View*.swift` | SwiftUI screens |
+
+## Loop mode
+
+An always-on improve → test → review cycle per git project. Sidebar **Loop → Add Project…** sets up `.loop/` in the repo:
+`SCOPE.md` (what "better" means), `checks.sh` (must exit 0), `loop.json` (base branch, autonomy 1–4, budgets, protected paths, gate).
+
+Each cycle: pick the top approved backlog item (or scout for ideas when the backlog runs low) → fresh git worktree →
+Claude Code builder with Claude Code's sandbox on (writes only in the worktree, no network, never prompts) → the
+project's checks, run by the engine under `sandbox-exec` (the builder can't change them) → guards (protected paths,
+secret patterns, size limit) → an independent read-only reviewer → commit on a local `loop/…` branch → **Needs you**.
+Nothing is pushed or merged unless you click **Push & Open PR…** (draft PR) or set `"gate": "pr"`.
+It stops building while `maxPendingReview` changes wait, pauses itself after repeated failures, honors a daily budget
+(Claude Code's API-equivalent estimate), and obeys Chief's model policy (area `jobs` must allow Claude Code).
+
+- Engine: `Loop/cc-loop.mjs` (zero-dependency Node, bundled at `Contents/Resources/loop/`, shim `~/.local/bin/cc-loop`).
+  It is the only writer of `~/.commandcenter/loop/`. Tests: `node Loop/test-loop.mjs` (stand-in Claude, no cost).
+- Runner: one terminal per enabled project in the **Loop** group (`cc-loop run <id>`); the app restarts it if it dies.
+- Master Chief: control socket `loop.*` and the ChiefHost MCP tool `commandcenter_loop` (list, status, init, start,
+  pause, resume, wake, stop, add, approve, reject, park, answer, events). Push/PR/discard are refused there: Jonathan's clicks only.

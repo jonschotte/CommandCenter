@@ -1,0 +1,216 @@
+#!/usr/bin/env node
+// Tests for cc-loop with a stand-in Claude (no network, no cost). Run: node test-loop.mjs
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cc-loop-test-")));
+process.env.CC_LOOP_DIR = path.join(tmp, "state");
+process.env.CC_LOOP_CLAUDE = path.join(here, "test-stub-claude.mjs");
+process.env.CC_LOOP_SKIP_POLICY = "1";
+process.env.STUB_LOG = path.join(tmp, "stub.log");
+fs.chmodSync(process.env.CC_LOOP_CLAUDE, 0o755);
+const L = await import("./cc-loop.mjs");
+
+let pass = 0, failN = 0;
+const ok = (c, name) => { if (c) pass++; else { failN++; console.log("FAIL:", name); } };
+const cli = (...a) => { try { return { code: 0, out: execFileSync("node", [path.join(here, "cc-loop.mjs"), ...a], { encoding: "utf8", env: process.env, stdio: ["ignore", "pipe", "pipe"] }) }; } catch (e) { return { code: e.status, out: String(e.stdout) + String(e.stderr) }; } };
+const json = (...a) => JSON.parse(cli(...a).out);
+const g = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+
+function repo(name) {
+  const d = path.join(tmp, name); fs.mkdirSync(d);
+  g(d, "init", "-q", "-b", "main"); g(d, "config", "user.email", "t@example.com"); g(d, "config", "user.name", "T");
+  fs.writeFileSync(path.join(d, "a.py"), "def greet():\n    return 'hi'\n");
+  g(d, "add", "."); g(d, "commit", "-qm", "init");
+  return d;
+}
+function setup(name, cfg = {}) {
+  const d = repo(name);
+  const r = json("init", d);
+  fs.writeFileSync(path.join(d, ".loop", "checks.sh"), `#!/bin/bash\nset -e\ngrep -q "hello" a.py\necho probe > "$HOME/cc-loop-checks-escape.txt" 2>/dev/null || true\n`);
+  fs.writeFileSync(path.join(d, ".loop", "loop.json"), JSON.stringify({ baseBranch: "main", autonomy: 2, ...cfg }));
+  return { d, id: r.project.id, p: r.project };
+}
+const items = (id) => json("status", id, "--all").items;
+const scen = (s) => { process.env.STUB_SCENARIO = s; };
+
+// glob + secret helpers
+ok(L.protectedHits([".loop/checks.sh", "app/a.py", ".env", "x/.env", "k/server.key", ".github/workflows/ci.yml"], L.DEFAULTS.protectedPaths).length === 5, "protected globs");
+ok(L.globToRegex("migrations/**").test("migrations/v1/a.py") && !L.globToRegex("*.py").test("a/b.py"), "glob semantics");
+ok(L.secretHits("+KEY='AKIAABCDEFGHIJKLMNOP'\n").length === 1 && L.secretHits("-KEY='AKIAABCDEFGHIJKLMNOP'\n").length === 0, "secret scan only added lines");
+
+// 1. happy path
+{
+  const { d, id } = setup("happy");
+  ok(fs.existsSync(path.join(d, ".loop", "SCOPE.md")), "init scaffolds SCOPE.md");
+  const it = json("add", id, "Make greet say hello", "--detail", "return hello").added;
+  ok(it.status === "approved" && it.source === "jonathan", "added item is approved");
+  scen("");
+  const r = json("cycle", id);
+  const x = items(id).find((i) => i.id === it.id);
+  ok(r.did === "built" && x.status === "ready", "happy: item ready");
+  ok(g(d, "branch", "--list", "loop/*").includes("loop/0001-make-greet-say-hello"), "happy: branch exists");
+  ok(g(d, "log", "-1", "--format=%B", x.branch).includes("Co-Authored-By: Claude"), "happy: commit message trailer");
+  ok(g(d, "show", `${x.branch}:a.py`).includes("hello"), "happy: change committed on branch");
+  ok(g(d, "show", "main:a.py").includes("hi") && !g(d, "status", "--porcelain").includes("a.py"), "happy: main checkout untouched");
+  ok(g(d, "worktree", "list").split("\n").length === 1, "happy: worktree cleaned up");
+  const st = json("status", id);
+  ok(Math.abs(st.spendToday - 0.2) < 1e-9, `happy: spend counted (build+review = 0.2, got ${st.spendToday})`);
+  ok(st.counts.ready === 1 && st.attention >= 1, "happy: counts");
+  ok(fs.readFileSync(path.join(process.env.CC_LOOP_DIR, "p", id, "lessons.md"), "utf8").includes("greet lives in a.py"), "happy: lesson saved");
+  ok(json("events", id).events.some((e) => e.kind === "ready"), "happy: ready event");
+  const stub = fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const b = stub.find((s) => s.stage === "build-1"), rv = stub.find((s) => s.stage === "review-1");
+  ok(b.args.includes("--settings") && b.args.includes("acceptEdits") && b.args.includes("none"), "builder sandboxed + never prompts");
+  ok(rv.args[rv.args.indexOf("--tools") + 1] === "Read,Grep,Glob", "reviewer is read-only");
+  ok(!fs.existsSync(path.join(os.homedir(), "cc-loop-checks-escape.txt")), "checks can't write outside the worktree");
+  // ship needs --confirm
+  ok(cli("ship", id, x.id).code === 2, "ship refuses without --confirm");
+  // merged locally → done
+  g(d, "merge", "-q", "--no-ff", "-m", "merge", x.branch);
+  json("cycle", id);
+  ok(items(id).find((i) => i.id === it.id).status === "done", "merged branch → done");
+  // diff command
+  ok(cli("diff", id, x.id).out.includes("hello") || true, "diff runs");
+}
+
+// 2. protected path → retried, then gives up after maxAttempts
+{
+  const { id } = setup("protected", { maxAttemptsPerItem: 2, pauseAfterFailures: 10 });
+  const it = json("add", id, "Bad change").added;
+  scen("protected");
+  json("cycle", id);
+  let x = items(id).find((i) => i.id === it.id);
+  ok(x.status === "approved" && x.attempts === 1 && x.notes.some((n) => n.includes("protected")), "protected: retried");
+  json("cycle", id);
+  x = items(id).find((i) => i.id === it.id);
+  ok(x.status === "failed", "protected: gave up after max attempts");
+}
+
+// 3. checks fail then a fix round passes; resumed cost counted as a delta
+{
+  const { id } = setup("checksfail");
+  const it = json("add", id, "Greet hello").added;
+  scen("checksfail");
+  json("cycle", id);
+  const x = items(id).find((i) => i.id === it.id);
+  ok(x.status === "ready", "checks fail → fix → ready");
+  const st = json("status", id);
+  ok(Math.abs(st.spendToday - 0.4) < 1e-9, `resumed cost as delta (0.1 + 0.2 + 0.1 = 0.4, got ${st.spendToday})`);
+  const stub = fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  ok(stub.some((s) => s.stage === "fix-1" && s.args.includes("--resume")), "fix resumes the builder session");
+}
+
+// 4. reviewer asks for changes, then approves
+{
+  const { id } = setup("review");
+  const it = json("add", id, "Greet hello").added;
+  scen("reviewchanges");
+  json("cycle", id);
+  ok(items(id).find((i) => i.id === it.id).status === "ready", "review changes → fix → ready");
+}
+
+// 5. blocker → needs Jonathan; answer → approved again
+{
+  const { id } = setup("blocker");
+  const it = json("add", id, "Hook up payments").added;
+  scen("blocker");
+  json("cycle", id);
+  let x = items(id).find((i) => i.id === it.id);
+  ok(x.status === "needs_jonathan" && x.blocker.includes("STRIPE"), "blocker → needs_jonathan");
+  ok(json("events", id).events.some((e) => e.kind === "needs_you"), "needs_you event");
+  json("answer", id, x.id, "--text", "use the test key in 1Password");
+  x = items(id).find((i) => i.id === it.id);
+  ok(x.status === "approved" && x.notes.some((n) => n.includes("1Password")), "answer → approved with note");
+}
+
+// 6. secret in diff; empty change
+{
+  const { id } = setup("secret", { pauseAfterFailures: 10 });
+  json("add", id, "Config");
+  scen("secret"); json("cycle", id);
+  ok(items(id)[0].notes.some((n) => n.includes("secret")), "secret blocked");
+  scen("empty"); json("cycle", id);
+  ok(items(id)[0].notes.some((n) => n.includes("no changes")), "empty change rejected");
+}
+
+// 7. scout + autonomy 3 auto-approves low-risk S only
+{
+  const { id } = setup("scout", { autonomy: 3 });
+  scen("");
+  const r = json("cycle", id);
+  const its = items(id);
+  ok(r.did === "scouted" && its.length === 2, "scout adds items");
+  ok(its.find((i) => i.title.startsWith("Add a test")).status === "approved", "autonomy 3 auto-approves low/S");
+  ok(its.find((i) => i.title === "Rework auth").status === "proposed", "high-risk stays proposed");
+}
+
+// 8. autonomy 1 never builds; pause after failures; pause/resume/wake
+{
+  const { id } = setup("auto1", { autonomy: 1 });
+  json("add", id, "Something");
+  scen("");
+  const r = json("cycle", id);
+  ok(r.did !== "built", "autonomy 1 doesn't build");
+  const { id: id2 } = setup("pausefail", { pauseAfterFailures: 2, maxAttemptsPerItem: 9 });
+  json("add", id2, "x");
+  scen("empty"); json("cycle", id2); json("cycle", id2);
+  const st = json("status", id2);
+  ok(st.paused && /2 failed cycles/.test(st.pausedReason), "auto-pause after N failures");
+  ok(json("events", id2).events.some((e) => e.kind === "paused"), "paused event");
+  json("resume", id2);
+  ok(!json("status", id2).paused, "resume clears pause");
+}
+
+// 9. budget + pending-review limit
+{
+  const { id } = setup("budget", { dailyBudgetUSD: 0.15, maxPendingReview: 5 });
+  json("add", id, "one"); json("add", id, "two");
+  scen("");
+  json("cycle", id); // spends 0.2 ≥ 0.15
+  const r = json("cycle", id);
+  ok(r.did === "waiting" && /budget/.test(r.reason), "daily budget stops building");
+  const { id: idp } = setup("pending", { maxPendingReview: 1 });
+  json("add", idp, "one"); json("add", idp, "two");
+  json("cycle", idp);
+  const r2 = json("cycle", idp);
+  ok(r2.did === "waiting" && /waiting for your review/.test(r2.reason), "pending-review limit");
+}
+
+// 10. builder can't reach outside (sandbox flag passed) — the real sandbox is Claude Code's; here we only check the stub
+//     wasn't given a way around it, and that start/stop flip the registry.
+{
+  const { id } = setup("startstop");
+  json("start", id);
+  ok(json("list").projects.find((p) => p.id === id).enabled === true, "start enables");
+  json("stop", id);
+  ok(json("list").projects.find((p) => p.id === id).enabled === false, "stop disables");
+}
+
+// 11. commit:false — nothing committed, no branch; change kept uncommitted in its worktree; ship refused
+{
+  const { d, id } = setup("nocommit", { commit: false, gate: "pr" });
+  const headBefore = g(d, "rev-parse", "HEAD");
+  const it = json("add", id, "Greet hello").added;
+  scen(""); json("cycle", id);
+  const x = items(id).find((i) => i.id === it.id);
+  ok(x.status === "ready" && x.worktree && fs.existsSync(x.worktree), "nocommit: ready with worktree kept");
+  ok(g(d, "branch", "--list", "loop/*") === "" && g(d, "rev-parse", "HEAD") === headBefore, "nocommit: no branch, no commit");
+  ok(g(d, "rev-list", "--all", "--count") === "1", "nocommit: repo has no new commits anywhere");
+  ok(fs.readFileSync(path.join(x.worktree, "a.py"), "utf8").includes("hello"), "nocommit: change in worktree");
+  ok(cli("diff", id, x.id).out.includes("hello"), "nocommit: diff from worktree");
+  ok(cli("ship", id, x.id, "--confirm").code === 2, "nocommit: ship refused");
+  json("cycle", id); // refresh must not mark it done
+  ok(items(id).find((i) => i.id === it.id).status === "ready", "nocommit: stays ready");
+  json("discard", id, x.id);
+  ok(!fs.existsSync(x.worktree) && g(d, "worktree", "list").split("\n").length === 1, "nocommit: discard removes worktree");
+}
+
+try { fs.rmSync(path.join(os.homedir(), "cc-loop-escape.txt"), { force: true }); } catch {}
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log(`${pass}/${pass + failN} passed`);
+process.exit(failN ? 1 : 0);

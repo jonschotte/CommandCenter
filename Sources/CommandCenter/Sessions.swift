@@ -56,6 +56,15 @@ enum SessionActivity {
     }
 }
 
+/// Terminal modes Claude Code (2.1.x) sets when it starts its full-screen UI: alternate screen, mouse
+/// button + drag reporting, SGR mouse encoding. With these set, the scroll wheel goes to Claude, which
+/// scrolls its own conversation history.
+enum ClaudeModes {
+    static let fullScreen = "\u{1B}[?1049h\u{1B}[?1000h\u{1B}[?1002h\u{1B}[?1006h"
+    /// Claude also asks for bracketed paste, so a pasted path arrives as one paste, not typed keys.
+    static let bracketedPaste = "\u{1B}[?2004h"
+}
+
 /// Terminal view that reports when output arrives, so we can tell "working" from "waiting for you".
 final class SessionTerminalView: LocalProcessTerminalView {
     var onData: (() -> Void)?
@@ -64,39 +73,18 @@ final class SessionTerminalView: LocalProcessTerminalView {
         onData?()
     }
 
-    /// ⌘V with an image (or copied files) on the clipboard types the file path(s), the way dropping a file
-    /// into Terminal does. Claude Code picks up image paths as attachments. Plain text pastes as usual.
     override func paste(_ sender: Any) {
-        let pb = NSPasteboard.general
-        let files = ImageAttach.fileURLs(pb)
-        if pb.string(forType: .string) == nil || !files.isEmpty {
-            let paths = ImageAttach.imagePaths(pb, includeAllFiles: true)
-            if !paths.isEmpty { typePaths(paths); return }
-        }
-        super.paste(sender)
-    }
-
-    private func typePaths(_ paths: [String]) {
-        // Sent as a bracketed paste when the program asks for it, like a real paste/drop.
-        var text = paths.map(ImageAttach.shellEscaped).joined(separator: " ") + " "
-        if getTerminal().bracketedPasteMode { text = "\u{1B}[200~" + text + "\u{1B}[201~" }
-        send(data: Array(text.utf8)[...])
-        window?.makeFirstResponder(self)
+        if !ImageAttach.pasteFiles(into: self) { super.paste(sender) }
     }
 
     private var dropRegistered = false
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if !dropRegistered { registerForDraggedTypes([.fileURL, .png, .tiff]); dropRegistered = true }
+        if !dropRegistered { ImageAttach.registerDrops(self); dropRegistered = true }
     }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let paths = ImageAttach.imagePaths(sender.draggingPasteboard, includeAllFiles: true)
-        guard !paths.isEmpty else { return false }
-        typePaths(paths)
-        return true
-    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { ImageAttach.drop(sender, into: self) }
 }
 
 struct LaunchSpec: Codable {
@@ -291,6 +279,11 @@ final class Session: ObservableObject, Identifiable {
 
         if let keeper = SessionVault.keeper {
             let sock = SessionVault.socket(id)
+            // Reattaching replays only the last 512 KB, which usually no longer holds the codes Claude sent at
+            // startup to go full-screen and turn on mouse reporting. Without them the wheel scrolls the local
+            // buffer instead of Claude's history. If Claude has since exited, the replay contains the codes
+            // that turn these back off.
+            if restored && spec.kind == .claude { terminal.feed(text: ClaudeModes.fullScreen + ClaudeModes.bracketedPaste) }
             if !restored { SessionVault.save(SessionRecord(id: id, spec: spec, started: started)) }
             let args = restored ? ["open", sock] : ["open", sock, "--"] + shellArgs
             terminal.startProcess(executable: keeper, args: args, environment: envList, execName: nil,
@@ -400,7 +393,7 @@ final class SessionStore: NSObject, ObservableObject, LocalProcessTerminalViewDe
     func newTerminal(in dir: String? = nil) -> Session {
         var d = dir
         if d == nil, case .session(let id) = selection { d = session(id)?.currentDirectory }
-        let directory = d ?? recentDirectories.first ?? NSHomeDirectory()
+        let directory = d ?? recentDirectories.first ?? defaultProjectsDirectory
         return launch(LaunchSpec(name: (directory as NSString).lastPathComponent, directory: directory,
                                  kind: .shell, model: "", modelLabel: "", command: ""))
     }
@@ -410,7 +403,7 @@ final class SessionStore: NSObject, ObservableObject, LocalProcessTerminalViewDe
     func newClaude(skipPermissions: Bool, in dir: String? = nil) -> Session {
         var d = dir
         if d == nil, case .session(let id) = selection { d = session(id)?.currentDirectory }
-        let directory = d ?? recentDirectories.first ?? NSHomeDirectory()
+        let directory = d ?? recentDirectories.first ?? defaultProjectsDirectory
         let command = skipPermissions ? "claude --dangerously-skip-permissions" : "claude"
         return launch(LaunchSpec(name: (directory as NSString).lastPathComponent, directory: directory,
                                  kind: .claude, model: "", modelLabel: skipPermissions ? "Claude · no prompts" : "Claude",
@@ -508,6 +501,11 @@ final class SessionStore: NSObject, ObservableObject, LocalProcessTerminalViewDe
             }
         }
         updateBadge()
+    }
+
+    /// Code Projects if it exists, else the home folder.
+    var defaultProjectsDirectory: String {
+        FileManager.default.fileExists(atPath: codeProjectsRoot) ? codeProjectsRoot : NSHomeDirectory()
     }
 
     func rememberDirectory(_ dir: String) {
