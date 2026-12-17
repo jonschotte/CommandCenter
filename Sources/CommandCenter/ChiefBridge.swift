@@ -322,6 +322,15 @@ final class CommandCenterControlServer {
             st.selection = .session(s.id)
             return ["shown": s.name]
 
+        case "terminals.rename":
+            let s = try find(p)
+            guard let n = (p["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty else {
+                throw CCFailure(code: "bad_request", message: "name required")
+            }
+            let old = s.name
+            s.rename(to: n)
+            return ["renamed": old, "name": s.name]
+
         default:
             throw CCFailure(code: "unknown_method", message: method)
         }
