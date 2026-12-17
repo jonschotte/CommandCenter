@@ -309,6 +309,28 @@ final class LoopStore: ObservableObject {
         tidyGroups()
     }
 
+    /// The preview the engine says is up (preview.json, written once the app answers; removed when it stops).
+    struct RunningPreview { let url: URL; let item: String? }
+    func runningPreview(_ projectID: String) -> RunningPreview? {
+        let file = Self.root + "/p/\(projectID)/preview.json"
+        guard let data = FileManager.default.contents(atPath: file),
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let u = (j["url"] as? String).flatMap(URL.init(string:)),
+              let pid = j["pid"] as? Int, kill(pid_t(pid), 0) == 0 else { return nil }
+        return RunningPreview(url: u, item: j["item"] as? String)
+    }
+
+    /// For a preview terminal's own menu: the URL if that terminal's preview is the one running.
+    func previewURL(for s: Session) -> URL? {
+        let c = s.spec.command
+        guard c.contains("cc-loop.mjs") && c.contains(" preview ") else { return nil }
+        for p in projects where c.contains(" preview \(shellQuote(p.id))") || c.contains(" preview \(p.id)") {
+            guard let pv = runningPreview(p.id) else { continue }
+            if let item = pv.item { if c.contains(item) { return pv.url } } else { return pv.url }
+        }
+        return nil
+    }
+
     /// Runs the project's app on localhost (sandboxed) in its own terminal and opens the browser when it's up.
     func startPreview(_ p: LoopProject, item: LoopItem?) {
         guard let store = SessionStore.shared, let node = nodePath else { message = "Node.js wasn't found; can't start a preview."; return }
@@ -494,6 +516,11 @@ struct LoopProjectView: View {
                 Text(abbreviatePath(p.folder)).font(.caption).foregroundStyle(.tertiary)
             }
             Spacer()
+            if let pv = loop.runningPreview(id) {
+                Button { NSWorkspace.shared.open(pv.url) } label: { Label("Open Preview", systemImage: "safari") }
+                    .buttonStyle(.borderedProminent)
+                    .help("Open the running localhost preview (\(pv.url.absoluteString)) in your browser")
+            }
             if !p.enabled {
                 Button { loop.perform(["start", id], project: id) } label: { Label("Start Loop", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
             } else {
@@ -583,8 +610,13 @@ struct LoopProjectView: View {
                         HStack {
                             Button("View Diff") { showDiff(it) }
                             if settings["preview"] is CCJSON {
-                                Button("Preview on localhost") { loop.startPreview(p, item: it) }
-                                    .help("Runs the app from this change on localhost, sandboxed: local test database, no network but localhost. Ctrl-C in its terminal stops it.")
+                                if let pv = loop.runningPreview(id), pv.item == it.id {
+                                    Button("Open Preview") { NSWorkspace.shared.open(pv.url) }
+                                        .help("This change is already running at \(pv.url.absoluteString). Opens it in your browser.")
+                                } else {
+                                    Button("Preview on localhost") { loop.startPreview(p, item: it) }
+                                        .help("Runs the app from this change on localhost, sandboxed: local test database, no network but localhost. Ctrl-C in its terminal stops it.")
+                                }
                             }
                             if let wt = it.worktree {
                                 Button("Open Worktree") { reveal(wt) }.buttonStyle(.borderedProminent).help(wt)
