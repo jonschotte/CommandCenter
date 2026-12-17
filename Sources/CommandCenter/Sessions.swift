@@ -299,6 +299,15 @@ final class Session: ObservableObject, Identifiable {
         claudeMessage = message
     }
 
+    /// A name the user typed in (sidebar "Rename…"). Kept across app restarts.
+    func rename(to name: String) {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, n != spec.name else { return }
+        objectWillChange.send()
+        spec.name = n
+        if persistent { SessionVault.save(SessionRecord(id: id, spec: spec, started: started)) }
+    }
+
     /// A session still named after its folder (the default) takes its name from the first real prompt,
     /// so two terminals opened in the same folder can be told apart. A name someone chose is kept.
     func adoptNameFromPrompt(_ prompt: String) {

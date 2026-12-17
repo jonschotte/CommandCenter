@@ -271,6 +271,7 @@ struct SessionTile: View {
         .draggable(GroupKey.of(session))
         .contextMenu {
             Button("Open") { store.selection = .session(session.id) }
+            Button("Rename…") { GroupStore.shared.renamingSession = session.id }
             Button("Restart") { store.restart(session) }
             Button("Reveal in Finder") { reveal(session.currentDirectory) }
             GroupMenu(key: GroupKey.of(session))

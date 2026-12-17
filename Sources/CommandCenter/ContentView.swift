@@ -22,6 +22,7 @@ struct ContentView: View {
         SessionRow(session: s).tag(SidebarItem.session(s.id))
             .draggable(GroupKey.of(s))
             .contextMenu {
+                Button("Rename…") { groups.renamingSession = s.id }
                 Button("Restart") { store.restart(s) }
                 Button("Reveal in Finder") { reveal(s.currentDirectory) }
                 GroupMenu(key: GroupKey.of(s))

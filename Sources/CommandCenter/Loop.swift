@@ -251,10 +251,43 @@ final class LoopStore: ObservableObject {
 
     // MARK: runners
 
-    static func runnerName(_ p: LoopProject) -> String { "Loop · \(p.name)" }
+    static func runnerName(_ p: LoopProject) -> String { "\(p.name) · Runner" }
+
+    /// Runner terminals are recognised by their command, not their name, so renaming one is safe.
+    static func isRunner(_ s: Session, _ p: LoopProject) -> Bool {
+        let c = s.spec.command
+        return c.contains("cc-loop.mjs") && (c.hasSuffix(" run " + shellQuote(p.id)) || c.hasSuffix(" run " + p.id))
+    }
+    static func isLoopTerminal(_ s: Session) -> Bool { s.spec.command.contains("cc-loop.mjs") }
 
     func runnerSession(_ p: LoopProject) -> Session? {
-        SessionStore.shared?.sessions.first { $0.name == Self.runnerName(p) && $0.isRunning }
+        SessionStore.shared?.sessions.first { Self.isRunner($0, p) && $0.isRunning }
+    }
+
+    private func loopGroup() -> SessionGroup {
+        let groups = GroupStore.shared
+        return groups.groups.first(where: { $0.name == "Loop" }) ?? groups.create("Loop")
+    }
+
+    /// Loop terminals (runners, previews) that aren't in any group yet go into "Loop".
+    /// One you've moved to another group yourself is left where you put it.
+    private func tidyGroups() {
+        guard let store = SessionStore.shared else { return }
+        let groups = GroupStore.shared
+        for s in store.sessions where Self.isLoopTerminal(s) && groups.assignments[GroupKey.of(s)] == nil {
+            groups.assign(GroupKey.of(s), to: loopGroup())
+        }
+    }
+
+    /// "Add pytest scaffolding and tests for trial distance helpers" → "Add pytest scaffolding and tests…"
+    static func shortTitle(_ t: String, max: Int = 34) -> String {
+        guard t.count > max else { return t }
+        var out = ""
+        for w in t.split(separator: " ") {
+            if out.count + w.count + 1 > max { break }
+            out += (out.isEmpty ? "" : " ") + w
+        }
+        return (out.isEmpty ? String(t.prefix(max)) : out) + "…"
     }
 
     /// One runner terminal per enabled project. Paused projects keep their runner (it just waits).
@@ -265,16 +298,15 @@ final class LoopStore: ObservableObject {
             launchedAt[p.id] = Date()
             // The engine says no runner is alive (pid gone or no heartbeat for 3 minutes). A leftover runner
             // terminal has dropped back to a shell, so replace it instead of keeping a stale tab around.
-            for old in store.sessions where old.name == Self.runnerName(p) { store.close(old) }
+            for old in store.sessions where Self.isRunner(old, p) { store.close(old) }
             let cmd = "\(shellQuote(node)) \(shellQuote(scriptPath)) run \(shellQuote(p.id))"
             let spec = LaunchSpec(name: Self.runnerName(p), directory: p.folder, kind: .custom, model: "", modelLabel: "", command: cmd)
             let previous = store.selection
             let s = store.launch(spec)
             store.selection = previous
-            let groups = GroupStore.shared
-            let g = groups.groups.first(where: { $0.name == "Loop" }) ?? groups.create("Loop")
-            groups.assign(GroupKey.of(s), to: g)
+            GroupStore.shared.assign(GroupKey.of(s), to: loopGroup())
         }
+        tidyGroups()
     }
 
     /// Runs the project's app on localhost (sandboxed) in its own terminal and opens the browser when it's up.
@@ -283,11 +315,9 @@ final class LoopStore: ObservableObject {
         var cmd = "\(shellQuote(node)) \(shellQuote(scriptPath)) preview \(shellQuote(p.id))"
         if let item { cmd += " " + shellQuote(item.id) }
         cmd += " --open"
-        let name = "Preview · " + (item.map { String($0.title.prefix(32)) } ?? "\(p.name) (base)")
+        let name = "Preview · " + (item.map { Self.shortTitle($0.title) } ?? "\(p.name) (base branch)")
         let s = store.launch(LaunchSpec(name: name, directory: p.folder, kind: .custom, model: "", modelLabel: "", command: cmd))
-        let groups = GroupStore.shared
-        let g = groups.groups.first(where: { $0.name == "Loop" }) ?? groups.create("Loop")
-        groups.assign(GroupKey.of(s), to: g)
+        GroupStore.shared.assign(GroupKey.of(s), to: loopGroup())
     }
 
     // MARK: notifications

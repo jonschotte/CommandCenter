@@ -35,6 +35,8 @@ final class GroupStore: ObservableObject {
     /// Set to show the "New Group" name prompt; the key (if any) is moved into the new group.
     @Published var namingNewGroupFor: String?? = nil
     @Published var renaming: SessionGroup?
+    /// Set to show the "Rename Terminal" prompt for an in-app session.
+    @Published var renamingSession: UUID?
 
     private var loading = true
 
@@ -211,6 +213,17 @@ struct GroupPrompts: ViewModifier {
                 Button("Cancel", role: .cancel) { groups.renaming = nil; name = "" }
             }
             .onChange(of: groups.renaming) { _, g in if let g { name = g.name } }
+            .alert("Rename Terminal", isPresented: Binding(get: { groups.renamingSession != nil }, set: { if !$0 { groups.renamingSession = nil } })) {
+                TextField("Name", text: $name)
+                Button("Rename") {
+                    if let id = groups.renamingSession { SessionStore.shared?.session(id)?.rename(to: name) }
+                    groups.renamingSession = nil; name = ""
+                }
+                Button("Cancel", role: .cancel) { groups.renamingSession = nil; name = "" }
+            }
+            .onChange(of: groups.renamingSession) { _, id in
+                if let id, let s = SessionStore.shared?.session(id) { name = s.name }
+            }
     }
 }
 
