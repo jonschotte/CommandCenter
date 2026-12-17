@@ -114,7 +114,10 @@ export const DEFAULTS = {
   reviewModel: null,
   gate: "local",               // local: branch waits for Jonathan's click · pr: push + draft PR automatically
   commit: true,                // false: never commit; a finished change stays uncommitted in its own worktree
-  preview: null,               // {setup?, command, env?}: shell strings; $PORT, $WORKTREE, $LOOP_FILES, $PREVIEW_PASSWORD set
+  preview: null,               // {setup?, command, env?, secrets?, networkPorts?, denyEnv?}: shell strings; $PORT, $WORKTREE, $LOOP_FILES, $PREVIEW_PASSWORD set
+                                //   secrets: {VAR: "keychain:<service>"}, read from the login Keychain at launch, given to `command` only
+                                //   networkPorts: [3306], outbound TCP allowed to these ports (plus DNS) for the app; everything else stays localhost-only
+                                //   denyEnv: {VAR: ["value", …]}, refuse to start if the app's env would have one of these values
   protectedPaths: [".loop/**", ".env", ".env.*", "**/.env", "**/*.pem", "**/*.key", ".git/**", ".github/workflows/**"],
 };
 export function settings(folder) {
@@ -198,14 +201,32 @@ function claudeSandboxSettings(runDir) {
   return f;
 }
 /** macOS Seatbelt profile for the checks: writes only inside the worktree and temp; no network but localhost. */
-function checksProfile(runDir, allowNetwork) {
-  const f = path.join(runDir, "checks.sb");
+function checksProfile(runDir, allowNetwork, ports = [], name = "checks.sb") {
+  const f = path.join(runDir, name);
+  const extra = ports.length ? ['(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
+    ...ports.map((pt) => `(allow network-outbound (remote tcp "*:${Number(pt)}"))`)] : [];
   fs.writeFileSync(f, [
     "(version 1)", "(allow default)", "(deny file-write*)",
     '(allow file-write* (subpath (param "WT")) (subpath "/private/tmp") (subpath "/private/var/folders") (subpath (param "CACHE")) (literal "/dev/null") (regex #"^/dev/tty") (regex #"^/dev/fd/"))',
-    ...(allowNetwork ? [] : ["(deny network-outbound)", '(allow network-outbound (remote ip "localhost:*"))']),
+    ...(allowNetwork ? [] : ["(deny network-outbound)", '(allow network-outbound (remote ip "localhost:*"))', ...extra]),
   ].join("\n") + "\n");
   return f;
+}
+
+/** Reads preview secrets from the login Keychain. Values are never printed or written to disk. */
+function previewSecrets(spec) {
+  const out = {}, missing = [];
+  for (const [k, ref] of Object.entries(spec || {})) {
+    if (!/^[A-Z_][A-Z0-9_]*$/i.test(k) || typeof ref !== "string" || !ref.startsWith("keychain:")) fail(`preview.secrets.${k}: use "keychain:<service name>"`, 2);
+    const service = ref.slice("keychain:".length);
+    try { out[k] = execFileSync("/usr/bin/security", ["find-generic-password", "-s", service, "-w"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).replace(/\n$/, ""); }
+    catch { missing.push(service); }
+  }
+  if (missing.length) {
+    fail("NEEDS JONATHAN: these Keychain items are missing. Add each one yourself (it asks for the value; nothing is shown):\n" +
+      missing.map((m) => `  security add-generic-password -U -a "$USER" -s '${m}' -w`).join("\n"), 2);
+  }
+  return out;
 }
 
 // ── running processes ────────────────────────────────────────────────────────────────────────────
@@ -737,6 +758,12 @@ async function runForever(p) {
 async function preview(p, itemId, openBrowser) {
   const s = settings(p.folder);
   if (!s.preview?.command) fail('no preview configured: add "preview": {"command": "…$PORT…"} to .loop/loop.json', 2);
+  // Credentials and the forbidden-value check come first, so a refusal leaves nothing behind.
+  const secrets = previewSecrets(s.preview.secrets);
+  for (const [k, bad] of Object.entries(s.preview.denyEnv || {})) {
+    const v = k in secrets ? secrets[k] : (s.preview.env || {})[k];
+    if ((Array.isArray(bad) ? bad : [bad]).includes(v)) fail(`refusing to start: ${k} is set to a value .loop/loop.json forbids (preview.denyEnv)`, 2);
+  }
   let wt, temp = false, label = "base branch";
   if (itemId) {
     const it = loadBacklog(p.id).items.find((x) => x.id === itemId || x.id === `i-${itemId}`);
@@ -753,18 +780,23 @@ async function preview(p, itemId, openBrowser) {
   const password = crypto.randomBytes(6).toString("base64url");
   const env = { HOME, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${path.dirname(process.execPath)}`, LANG: "en_US.UTF-8", ...(s.preview.env || {}),
     PORT: String(port), WORKTREE: fs.realpathSync(wt), LOOP_FILES: loopFiles, PREVIEW_PASSWORD: password, PYTHONDONTWRITEBYTECODE: "1" };
+  const appEnv = { ...env, ...secrets };
+  const ports = (s.preview.networkPorts || []).map(Number).filter((n) => Number.isInteger(n) && n > 0 && n < 65536);
   const prof = checksProfile(runDir, false);
-  const sb = (cmd) => ["-f", prof, "-D", `WT=${fs.realpathSync(wt)}`, "-D", `CACHE=${fs.realpathSync(runDir)}`, "/bin/bash", "-c", cmd];
+  const appProf = checksProfile(runDir, false, ports, "app.sb");
+  const sb = (cmd, pf = prof) => ["-f", pf, "-D", `WT=${fs.realpathSync(wt)}`, "-D", `CACHE=${fs.realpathSync(runDir)}`, "/bin/bash", "-c", cmd];
   const cleanup = () => { if (temp) { try { git(p.folder, ["worktree", "remove", "--force", wt]); } catch {} } try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} };
   say(`Preview of ${p.name}: ${label}`);
   say(`worktree ${wt}`);
-  say("sandboxed: writes only inside that worktree and temp; network to localhost only (no AWS, no internet)");
+  say(ports.length ? `sandboxed: writes only inside that worktree and temp; network to localhost, plus TCP port ${ports.join(", ")} for the app`
+                   : "sandboxed: writes only inside that worktree and temp; network to localhost only (no AWS, no internet)");
+  if (Object.keys(secrets).length) say(`credentials from Keychain: ${Object.keys(secrets).join(", ")} (app only, not setup)`);
   if (s.preview.setup) {
     say("setting up…");
     const r = spawnSyncLike("/usr/bin/sandbox-exec", sb(s.preview.setup), { cwd: wt, env });
     if (r !== 0) { cleanup(); fail(`preview setup failed (exit ${r})`); }
   }
-  const child = spawn("/usr/bin/sandbox-exec", sb(s.preview.command), { cwd: wt, env, stdio: "inherit", detached: true });
+  const child = spawn("/usr/bin/sandbox-exec", sb(s.preview.command, appProf), { cwd: wt, env: appEnv, stdio: "inherit", detached: true });
   const stop = () => { try { process.kill(-child.pid, "SIGTERM"); } catch {} };
   for (const sgn of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sgn, () => { say(`stopping (${sgn})`); stop(); });
   const url = `http://127.0.0.1:${port}/`;

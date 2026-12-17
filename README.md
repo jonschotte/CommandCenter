@@ -63,6 +63,7 @@ It stops building while `maxPendingReview` changes wait, pauses itself after rep
   worktree (Open Worktree / Terminal Here / Preview / Discard).
 - Engine: `Loop/cc-loop.mjs` (zero-dependency Node, bundled at `Contents/Resources/loop/`, shim `~/.local/bin/cc-loop`).
   It is the only writer of `~/.commandcenter/loop/`. Tests: `node Loop/test-loop.mjs` (stand-in Claude, no cost).
+- **Preview data from a dev database**: `preview.secrets` (`{"VAR": "keychain:<service>"}`) reads credentials from your login Keychain at launch and hands them only to the app (never to setup, the builder or checks; never printed or saved). `preview.networkPorts` (e.g. `[3306]`) lets the app reach those TCP ports; all other traffic stays localhost-only. `preview.denyEnv` (e.g. `{"RDS_DB_NAME": ["curova"]}`) refuses to start if a value is forbidden, such as a production database name.
 - **Open Preview**: when a preview is running, the project header and that change's card show *Open Preview* (and the preview terminal's right-click menu has *Open Preview in Browser*) instead of starting a second copy.
 - Runner: one terminal per enabled project (`<Project> · Runner`, running `cc-loop run <id>`); the app restarts it if it dies. Runners are found by their command, so renaming one is safe. Any loop terminal (runner or preview) that isn't in a group is filed under **Loop**; one you've moved elsewhere stays put.
 - Master Chief: control socket `loop.*` and the ChiefHost MCP tool `commandcenter_loop` (list, status, init, start,
