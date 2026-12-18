@@ -769,6 +769,16 @@ async function runForever(p) {
 async function preview(p, itemId, openBrowser) {
   const s = settings(p.folder);
   if (!s.preview?.command) fail('no preview configured: add "preview": {"command": "…$PORT…"} to .loop/loop.json', 2);
+  // One preview per change: two would share the worktree's local database (and reset each other's login).
+  const running = readJSON(path.join(pdir(p.id), "preview.json"), null);
+  if (running?.pid && (running.item || null) === (itemId || null) && running.pid !== process.pid) {
+    let alive = false; try { process.kill(running.pid, 0); alive = true; } catch {}
+    if (alive) {
+      say(`already running: ${running.url}  (stop it with Ctrl-C in its terminal first to start a fresh one)`);
+      if (openBrowser) spawn("/usr/bin/open", [running.url], { stdio: "ignore", detached: true }).unref();
+      process.exit(0);
+    }
+  }
   // Credentials and the forbidden-value check come first, so a refusal leaves nothing behind.
   const secrets = previewSecrets(s.preview.secrets);
   for (const [k, bad] of Object.entries(s.preview.denyEnv || {})) {
@@ -796,7 +806,10 @@ async function preview(p, itemId, openBrowser) {
   const prof = checksProfile(runDir, false);
   const appProf = checksProfile(runDir, false, ports, "app.sb");
   const sb = (cmd, pf = prof) => ["-f", pf, "-D", `WT=${fs.realpathSync(wt)}`, "-D", `CACHE=${fs.realpathSync(runDir)}`, "/bin/bash", "-c", cmd];
-  const cleanup = () => { if (temp) { try { git(p.folder, ["worktree", "remove", "--force", wt]); } catch {} } try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} };
+  const cleanup = () => { try { const pj = readJSON(path.join(pdir(p.id), "preview.json"), null); if (pj?.pid === process.pid) fs.rmSync(path.join(pdir(p.id), "preview.json")); } catch {}
+    if (temp) { try { git(p.folder, ["worktree", "remove", "--force", wt]); } catch {} } try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} };
+  // Claim the preview slot now (not only once it's up), so a second start of the same change is refused.
+  writeAtomic(path.join(pdir(p.id), "preview.json"), { url: `http://127.0.0.1:${port}/`, item: itemId || null, pid: process.pid, startedAt: now(), ready: false });
   say(`Preview of ${p.name}: ${label}`);
   say(`worktree ${wt}`);
   say(ports.length ? `sandboxed: writes only inside that worktree and temp; network to localhost, plus TCP port ${ports.join(", ")} for the app`
@@ -819,7 +832,7 @@ async function preview(p, itemId, openBrowser) {
       const up = await new Promise((res) => { const c = require_net().connect(port, "127.0.0.1", () => { c.end(); res(true); }); c.on("error", () => res(false)); });
       if (up) {
         say(`▶ ready: ${url}   (Ctrl-C stops the preview)`);
-        writeAtomic(path.join(pdir(p.id), "preview.json"), { url, item: itemId || null, pid: process.pid, startedAt: now() });
+        writeAtomic(path.join(pdir(p.id), "preview.json"), { url, item: itemId || null, pid: process.pid, startedAt: now(), ready: true });
         if (openBrowser) spawn("/usr/bin/open", [url], { stdio: "ignore", detached: true }).unref();
         return;
       }
