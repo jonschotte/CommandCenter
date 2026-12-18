@@ -482,8 +482,19 @@ async function scout(p, s, model, backlog, lessons) {
   ensureDir(runDir);
   await patchState(id, { cycle: cycleNo, phase: "scouting", currentItem: null, lastScoutAt: now() });
   say(`▶ cycle ${cycleNo}: scouting for ideas`);
-  const r = await claudeRun({ prompt: scoutPrompt(p.folder, s, backlog, lessons), cwd: p.folder, runDir, label: "scout", tools: ["Read", "Grep", "Glob"],
-    schema: ITEM_SCHEMA, model, budget: s.runBudgetUSD, timeoutMs: 20 * 60000, sandbox: false });
+  // Scout reads a clean checkout of the base branch, never the project folder itself: that folder can hold
+  // untracked secrets (.env and the like) that must not end up in a model prompt.
+  const wt = path.join(files(id).worktrees, `scout-${shortId()}`);
+  let r;
+  try {
+    git(p.folder, ["worktree", "add", "-q", "--detach", wt, baseRef(p.folder, s.baseBranch)]);
+    r = await claudeRun({ prompt: scoutPrompt(p.folder, s, backlog, lessons), cwd: wt, runDir, label: "scout", tools: ["Read", "Grep", "Glob"],
+      schema: ITEM_SCHEMA, model, budget: s.runBudgetUSD, timeoutMs: 20 * 60000, sandbox: false });
+  } catch (e) {
+    r = { ok: false, error: `couldn't make a clean checkout for scouting: ${e.message}`, cost: 0 };
+  } finally {
+    try { git(p.folder, ["worktree", "remove", "--force", wt]); } catch {}
+  }
   await addSpend(id, r.cost);
   if (!r.ok || !r.structured) {
     await patchState(id, { phase: "idle" });
