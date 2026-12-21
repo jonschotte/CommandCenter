@@ -60,7 +60,7 @@ struct ContentView: View {
                 // ChiefHost's sessions get their own section (with a real terminal), not "Other Terminals".
                 let external = scanner.agents.filter { !$0.inApp && $0.category == .agent && $0.host != "ChiefHost" }
                 Section {
-                    ForEach(store.sessions.filter { groups.group(for: GroupKey.of($0)) == nil }) { s in sessionRow(s) }
+                    ForEach(store.visible.filter { groups.group(for: GroupKey.of($0)) == nil }) { s in sessionRow(s) }
                     HStack(spacing: 12) {
                         Button { store.newClaude(skipPermissions: false) } label: { Label("Claude", systemImage: "sparkles") }
                             .help("Start Claude Code now in the current folder (⌥⌘C)")
@@ -96,7 +96,7 @@ struct ContentView: View {
                         }
                 }
                 ForEach(groups.groups) { g in
-                    let inGroup = store.sessions.filter { groups.assignments[GroupKey.of($0)] == g.id }
+                    let inGroup = store.visible.filter { groups.assignments[GroupKey.of($0)] == g.id }
                     let extInGroup = external.filter { groups.assignments[GroupKey.of($0)] == g.id }
                     Section(isExpanded: groups.binding(expanded: g)) {
                         ForEach(inGroup) { s in sessionRow(s) }

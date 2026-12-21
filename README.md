@@ -47,6 +47,24 @@ SwiftTerm v1.20.0 is vendored in `Vendor/SwiftTerm` (MIT).
 An always-on improve → test → review cycle per git project. Sidebar **Loop → Add Project…** sets up `.loop/` in the repo:
 `SCOPE.md` (what "better" means), `checks.sh` (must exit 0), `loop.json` (base branch, autonomy 1–4, budgets, protected paths, gate).
 
+**Two flows** (`"flow"` in `loop.json`; default continuous when `"commit": false`):
+- **Continuous**: the loop never waits for you. A finished change joins **the loop's version** (a private worktree:
+  base branch + every kept change, staged, never committed, never your branches) and the loop moves on. The panel
+  lists *Changes to look at* (Looks Good / Undo… / See the Code); anything not looked at within `reviewWindowHours`
+  (24) is kept automatically, and ideas that aren't high-risk are approved after the same window. Every `retroEvery`
+  (4) builds a **check-up** runs the checks on the whole version and reviews how recent work went (fix rounds,
+  reviewer notes, your undos and messages), saving lessons and queuing follow-ups. When the base branch moves, the
+  version is rebuilt on it (changes already in the base are marked done; ones that no longer fit are rebuilt).
+  `maxUnreviewed` (20) is a safety cap. **Try It** previews the loop's version; **Save as Patch…** exports it.
+- **Review** (the original): each change waits on a local branch (or its own worktree) for you.
+
+**Tell the loop**: a message box at the top of the panel. Plain English in; the loop replies and may add work, add a
+note to `SCOPE.md`, answer one of its own questions, skip or re-prioritize items, pause/resume, or remember a lesson
+(`cc-loop tell <project> <message>`, log in `p/<id>/tell.jsonl`). It reads code only from the loop's version or a
+clean checkout, never your project folder.
+
+The runner and preview terminals are hidden from the sidebar and dashboard; the panel's ⋯ menu has *Show Activity Log*.
+
 Each cycle: pick the top approved backlog item (or scout for ideas when the backlog runs low) → fresh git worktree →
 Claude Code builder with Claude Code's sandbox on (writes only in the worktree, no network, never prompts) → the
 project's checks, run by the engine under `sandbox-exec` (the builder can't change them) → guards (protected paths,
@@ -65,6 +83,6 @@ It stops building while `maxPendingReview` changes wait, pauses itself after rep
   It is the only writer of `~/.commandcenter/loop/`. Tests: `node Loop/test-loop.mjs` (stand-in Claude, no cost).
 - **Preview data from a dev database**: `preview.secrets` (`{"VAR": "keychain:<service>"}`) reads credentials from your login Keychain at launch and hands them only to the app (never to setup, the builder or checks; never printed or saved). `preview.networkPorts` (e.g. `[3306]`) lets the app reach those TCP ports; all other traffic stays localhost-only. `preview.denyEnv` (e.g. `{"RDS_DB_NAME": ["curova"]}`) refuses to start if a value is forbidden, such as a production database name.
 - **Open Preview**: when a preview is running, the project header and that change's card show *Open Preview* (and the preview terminal's right-click menu has *Open Preview in Browser*) instead of starting a second copy.
-- Runner: one terminal per enabled project (`<Project> · Runner`, running `cc-loop run <id>`); the app restarts it if it dies. Runners are found by their command, so renaming one is safe. Any loop terminal (runner or preview) that isn't in a group is filed under **Loop**; one you've moved elsewhere stays put.
+- Runner: one hidden terminal per enabled project (`<Project> · Runner`, running `cc-loop run <id>`); the app restarts it if it dies. Runners are found by their command, so renaming one is safe. A preview terminal is closed when its preview ends.
 - Master Chief: control socket `loop.*` and the ChiefHost MCP tool `commandcenter_loop` (list, status, init, start,
-  pause, resume, wake, stop, add, approve, reject, park, answer, events). Push/PR/discard are refused there: Jonathan's clicks only.
+  pause, resume, wake, stop, add, approve, reject, park, answer, tell, events). Keep/undo/discard and push/PR are refused there: Jonathan's clicks only.

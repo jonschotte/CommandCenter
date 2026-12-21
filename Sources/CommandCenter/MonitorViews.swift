@@ -37,18 +37,18 @@ struct DashboardView: View {
                     }
                 }
 
-                if store.sessions.isEmpty && external.isEmpty {
+                if store.visible.isEmpty && external.isEmpty {
                     EmptyHint(text: "No terminals yet. Open a terminal, or start a session with Claude or a local model.", symbol: "terminal")
                 }
 
                 ForEach(groups.groups) { g in
-                    let ss = store.sessions.filter { groups.assignments[GroupKey.of($0)] == g.id }
+                    let ss = store.visible.filter { groups.assignments[GroupKey.of($0)] == g.id }
                     let xs = external.filter { groups.assignments[GroupKey.of($0)] == g.id }
                     if !ss.isEmpty || !xs.isEmpty {
                         tileSection(title: g.name, color: g.color, group: g, sessions: ss, agents: xs)
                     }
                 }
-                let ungroupedS = store.sessions.filter { groups.group(for: GroupKey.of($0)) == nil }
+                let ungroupedS = store.visible.filter { groups.group(for: GroupKey.of($0)) == nil }
                 let ungroupedX = external.filter { groups.group(for: GroupKey.of($0)) == nil }
                 if !ungroupedS.isEmpty {
                     tileSection(title: groups.groups.isEmpty ? "Sessions" : "Ungrouped", color: Theme.accent, group: nil, sessions: ungroupedS, agents: [])

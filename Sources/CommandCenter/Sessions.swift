@@ -340,6 +340,10 @@ final class SessionStore: NSObject, ObservableObject, LocalProcessTerminalViewDe
     @Published var recentDirectories: [String] = UserDefaults.standard.stringArray(forKey: "recentDirectories") ?? []
 
     static weak var shared: SessionStore?
+    /// Terminals shown in the sidebar and dashboard. Loop mode's own terminals (runner, previews) are plumbing:
+    /// they're reached from the Loop panel instead.
+    var visible: [Session] { sessions.filter { !LoopStore.isLoopTerminal($0) } }
+
     static var liveCount: Int { shared?.sessions.filter { $0.isRunning }.count ?? 0 }
 
     private var timer: Timer?

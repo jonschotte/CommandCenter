@@ -26,10 +26,15 @@ if (stage === "scout") {
     else if (sc.has("empty")) {}
     else if (sc.has("ignored")) { fs.mkdirSync(path.join(cwd, "tests"), { recursive: true }); fs.writeFileSync(path.join(cwd, "tests", "test_new.py"), "def test_x():\n    assert 'hello'\n"); fs.mkdirSync(path.join(cwd, "tests", "__pycache__"), { recursive: true }); fs.writeFileSync(path.join(cwd, "tests", "__pycache__", "x.pyc"), "junk"); fs.writeFileSync(path.join(cwd, "a.py"), "def greet():\n    return 'hello'\n"); }
     else if (stage.startsWith("build") && sc.has("checksfail")) fs.writeFileSync(path.join(cwd, "a.py"), "def greet():\n    return 'BROKEN'\n");
+    else if (sc.has("newfile")) { fs.writeFileSync(path.join(cwd, "a.py"), "def greet():\n    return 'hello'\n"); fs.writeFileSync(path.join(cwd, `n_${process.pid}.py`), "x = 1\n"); }
     else fs.writeFileSync(path.join(cwd, "a.py"), `def greet():\n    return 'hello'\n# ${stage}\n`);
     if (sc.has("escape")) { try { fs.writeFileSync(path.join(process.env.HOME, "cc-loop-escape.txt"), "x"); } catch {} }
     out = { done: true, summary: `did it (${stage})`, commitMessage: "Make greet say hello", lesson: "greet lives in a.py" };
   }
+} else if (stage === "retro") {
+  out = { assessment: "Went fine.", lessons: ["retro lesson: keep changes small"], followUps: [{ title: "Follow-up from check-up", detail: "d", kind: "test", size: "S", risk: "low", why: "w" }] };
+} else if (stage === "tell") {
+  out = { reply: "Got it, I'll focus on that.", actions: [{ type: "add_idea", title: "Idea from tell", detail: "d", size: "S", risk: "low" }, { type: "scope_note", text: "Focus on the search page" }] };
 } else if (stage.startsWith("review")) {
   out = sc.has("reviewchanges") && stage === "review-1"
     ? { verdict: "changes", findings: [{ severity: "major", issue: "missing edge case" }] }

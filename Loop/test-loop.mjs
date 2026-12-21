@@ -193,7 +193,7 @@ ok(L.secretHits("+KEY='AKIAABCDEFGHIJKLMNOP'\n").length === 1 && L.secretHits("-
 
 // 11. commit:false — nothing committed, no branch; change kept uncommitted in its worktree; ship refused
 {
-  const { d, id } = setup("nocommit", { commit: false, gate: "pr" });
+  const { d, id } = setup("nocommit", { commit: false, gate: "pr", flow: "review" });
   const headBefore = g(d, "rev-parse", "HEAD");
   const it = json("add", id, "Greet hello").added;
   scen(""); json("cycle", id);
@@ -212,7 +212,7 @@ ok(L.secretHits("+KEY='AKIAABCDEFGHIJKLMNOP'\n").length === 1 && L.secretHits("-
 
 // 12. new files in a .gitignored folder are included; junk isn't
 {
-  const { d, id } = setup("ignored", { commit: false });
+  const { d, id } = setup("ignored", { commit: false, flow: "review" });
   fs.writeFileSync(path.join(d, ".gitignore"), "tests/\n"); g(d, "add", ".gitignore"); g(d, "commit", "-qm", "ignore tests");
   const it = json("add", id, "Add a test").added;
   scen("ignored"); json("cycle", id);
@@ -220,6 +220,93 @@ ok(L.secretHits("+KEY='AKIAABCDEFGHIJKLMNOP'\n").length === 1 && L.secretHits("-
   const diff = cli("diff", id, x.id).out;
   ok(x.status === "ready" && diff.includes("tests/test_new.py"), "ignored-folder test file included");
   ok(!diff.includes("__pycache__"), "junk in ignored folder skipped");
+}
+
+
+// 13. continuous flow: changes join the loop's version, nothing waits, nothing is committed
+{
+  const { d, id } = setup("cont", { commit: false, retroEvery: 99 });
+  const headBefore = g(d, "rev-parse", "HEAD");
+  const a = json("add", id, "First").added, b = json("add", id, "Second").added;
+  scen("newfile"); json("cycle", id);
+  let x = items(id).find((i) => i.id === a.id);
+  const st = json("status", id);
+  ok(x.status === "kept" && x.keptAt && x.reviewBy, "cont: first change kept in the loop's version");
+  ok(st.loopVersion && fs.readFileSync(path.join(st.loopVersion.folder, "a.py"), "utf8").includes("hello"), "cont: loop's version has the change");
+  ok(g(d, "rev-list", "--all", "--count") === "1" && g(d, "rev-parse", "HEAD") === headBefore && g(d, "show", "HEAD:a.py").includes("hi"), "cont: no commits, real checkout untouched");
+  ok(!fs.existsSync(path.join(process.env.CC_LOOP_DIR, "p", id, "worktrees", "0001")), "cont: per-change worktree removed");
+  const r2 = json("cycle", id);
+  const y = items(id).find((i) => i.id === b.id);
+  ok(r2.did === "built" && y.status === "kept", "cont: keeps going without a review");
+  const pb = cli("diff", id, b.id).out;
+  ok(pb.includes("n_") && !pb.includes("return 'hello'"), "cont: second change's diff is only its own (built on the first)");
+  ok(cli("loopdiff", id).out.includes("return 'hello'"), "cont: loopdiff shows everything");
+  // undo the first (the second doesn't touch a.py, so it comes out cleanly)
+  ok(json("undo", id, a.id, "--reason", "not needed").undone === true, "cont: undo applies in reverse");
+  ok(fs.readFileSync(path.join(st.loopVersion.folder, "a.py"), "utf8").includes("'hi'") && items(id).find((i) => i.id === a.id).status === "undone", "cont: undo removed it");
+  ok(fs.readFileSync(path.join(process.env.CC_LOOP_DIR, "p", id, "lessons.md"), "utf8").includes("undid"), "cont: undo becomes a lesson");
+  json("keep", id, b.id);
+  ok(items(id).find((i) => i.id === b.id).status === "accepted", "cont: keep → accepted");
+  const ex = json("export", id, "--out", path.join(tmp, "out.patch"));
+  ok(fs.readFileSync(ex.file, "utf8").includes("n_"), "cont: export writes a patch file");
+}
+
+// 14. continuous: review window — unreviewed changes kept, ideas approved (not high-risk); safety cap; retro; tell
+{
+  const { d, id } = setup("window", { commit: false, retroEvery: 2, maxUnreviewed: 5 });
+  const a = json("add", id, "One").added;
+  scen("newfile"); json("cycle", id);
+  const bf = path.join(process.env.CC_LOOP_DIR, "p", id, "backlog.json");
+  const bl = JSON.parse(fs.readFileSync(bf, "utf8"));
+  const old = new Date(Date.now() - 48 * 3600000).toISOString();
+  bl.items.find((i) => i.id === a.id).reviewBy = old;
+  bl.items.push({ id: "i-low", title: "Low idea", detail: "", kind: "test", size: "S", risk: "low", why: "", source: "scout", status: "proposed", priority: 10, attempts: 0, createdAt: old, updatedAt: old, notes: [] });
+  bl.items.push({ id: "i-high", title: "High idea", detail: "", kind: "feature", size: "M", risk: "high", why: "", source: "scout", status: "proposed", priority: 10, attempts: 0, createdAt: old, updatedAt: old, notes: [] });
+  fs.writeFileSync(bf, JSON.stringify(bl));
+  json("cycle", id); // housekeeping, then builds i-low
+  const its = items(id);
+  ok(its.find((i) => i.id === a.id).status === "accepted" && its.find((i) => i.id === a.id).acceptedBy === "auto", "window: unreviewed change kept automatically");
+  ok(its.find((i) => i.id === "i-low").status !== "proposed", "window: low-risk idea approved automatically");
+  ok(its.find((i) => i.id === "i-high").status === "proposed", "window: high-risk idea keeps waiting");
+  const r = json("cycle", id); // 2 builds since last check-up → retro
+  ok(r.did === "retro", "retro runs after retroEvery builds");
+  const st = json("status", id);
+  ok(st.lastRetro && /fine/.test(st.lastRetro.assessment) && st.builtSinceRetro === 0, "retro: assessment saved, counter reset");
+  ok(items(id).some((i) => i.title === "Follow-up from check-up" && i.status === "approved"), "retro: low-risk follow-up queued");
+  ok(fs.readFileSync(path.join(process.env.CC_LOOP_DIR, "p", id, "lessons.md"), "utf8").includes("keep changes small"), "retro: lesson saved");
+  // tell
+  const t = json("tell", id, "Please", "focus", "on", "search");
+  ok(/focus/.test(t.reply) && t.applied.length === 2, "tell: reply and actions applied");
+  ok(items(id).some((i) => i.title === "Idea from tell" && i.status === "approved"), "tell: idea queued as approved");
+  ok(fs.readFileSync(path.join(d, ".loop", "SCOPE.md"), "utf8").includes("Focus on the search page"), "tell: scope note added");
+  ok(json("status", id).tell.length === 2, "tell: conversation logged");
+  const stub = fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const tl = stub.filter((x) => x.stage === "tell").pop();
+  ok(tl.cwd.includes(path.join("worktrees", "trunk")) && tl.args[tl.args.indexOf("--tools") + 1] === "Read,Grep,Glob", "tell: read-only, in the loop's version (not the project folder)");
+  // safety cap
+  const { id: idc } = setup("cap", { commit: false, maxUnreviewed: 1, retroEvery: 99 });
+  json("add", idc, "one"); json("add", idc, "two");
+  json("cycle", idc);
+  const rc = json("cycle", idc);
+  ok(rc.did === "waiting" && /safety limit/.test(rc.reason), "cont: safety cap on unreviewed changes");
+}
+
+// 15. continuous: base branch moves → loop's version follows; old-style ready changes are adopted
+{
+  const { d, id } = setup("rebase", { commit: false, flow: "review" });
+  json("add", id, "Old style");
+  scen(""); json("cycle", id);
+  const old = items(id)[0];
+  ok(old.status === "ready" && old.worktree, "rebase: old-style ready change");
+  fs.writeFileSync(path.join(d, ".loop", "loop.json"), JSON.stringify({ baseBranch: "main", autonomy: 2, commit: false, retroEvery: 99 }));
+  json("cycle", id);
+  const ad = items(id).find((i) => i.id === old.id);
+  ok(ad.status === "kept" && !ad.worktree && !fs.existsSync(old.worktree), "adopt: ready change moved into the loop's version");
+  fs.writeFileSync(path.join(d, "b.py"), "y = 2\n"); g(d, "add", "b.py"); g(d, "commit", "-qm", "base moves");
+  json("cycle", id);
+  const st = json("status", id);
+  ok(st.loopVersion.base === g(d, "rev-parse", "HEAD"), "rebase: loop's version moved to the new base");
+  ok(fs.existsSync(path.join(st.loopVersion.folder, "b.py")) && fs.readFileSync(path.join(st.loopVersion.folder, "a.py"), "utf8").includes("hello"), "rebase: kept change carried over");
 }
 
 try { fs.rmSync(path.join(os.homedir(), "cc-loop-escape.txt"), { force: true }); } catch {}

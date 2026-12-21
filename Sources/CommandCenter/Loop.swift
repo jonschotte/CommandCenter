@@ -6,7 +6,8 @@ import UserNotifications
 // Loop mode: an always-on improve → test → review cycle per project.
 // The engine is `cc-loop` (Loop/cc-loop.mjs, bundled in Resources/loop). It is the only writer of the loop's
 // files; this app reads its JSON output, runs it for every change, and keeps one runner terminal per enabled
-// project alive (in the "Loop" group). Master Chief drives it through the control socket (`loop.*`), except
+// project alive. Runner and preview terminals are plumbing: hidden from the sidebar, reached from the panel.
+// Master Chief drives it through the control socket (`loop.*`), except reviewing (keep / undo / discard) and
 // pushing / opening PRs, which only Jonathan's click here can do.
 
 struct LoopProject: Identifiable, Equatable {
@@ -27,6 +28,8 @@ struct LoopProject: Identifiable, Equatable {
     let ready: Int
     let needsYou: Int
     let proposed: Int
+    let kept: Int
+    let nextCycleAt: Date?
 
     init(_ j: CCJSON) {
         id = j["id"] as? String ?? ""
@@ -47,11 +50,16 @@ struct LoopProject: Identifiable, Equatable {
         ready = (c["ready"] as? NSNumber)?.intValue ?? 0
         needsYou = (c["needsYou"] as? NSNumber)?.intValue ?? 0
         proposed = (c["proposed"] as? NSNumber)?.intValue ?? 0
+        kept = (c["kept"] as? NSNumber)?.intValue ?? 0
+        nextCycleAt = (j["nextCycleAt"] as? String).flatMap { ISO8601DateFormatter.loop.date(from: $0) }
     }
+
+    /// Things worth a look (none of them block the loop except questions it asked).
+    var toLookAt: Int { ready + needsYou + proposed + kept }
 
     var activity: SessionActivity {
         if !enabled { return .exited }
-        if attention > 0 && (ready > 0 || needsYou > 0) { return .needsYou }
+        if needsYou > 0 || ready > 0 { return .needsYou }
         if paused || !running { return .idle }
         return ["building", "scouting"].contains(phase) ? .working : .yourTurn
     }
@@ -61,16 +69,33 @@ struct LoopProject: Identifiable, Equatable {
         if paused { return "Paused: \(pausedReason ?? "")" }
         if !running { return "Starting runner…" }
         switch phase {
-        case "building": return "Building: \(currentTitle ?? "")"
-        case "scouting": return "Scouting for ideas"
+        case "building": return "Working on: \(currentTitle ?? "")"
+        case "scouting": return "Looking for new ideas"
+        case "retro": return "Checking how it's going"
         case "waiting": return waitingReason ?? "Waiting"
-        default: return waitingReason ?? "Idle between cycles"
+        default:
+            if let w = waitingReason { return w }
+            if let n = nextCycleAt, n > Date() { return "Resting · next step at \(n.formatted(date: .omitted, time: .shortened))" }
+            return "Between steps"
         }
     }
 }
 
+extension ISO8601DateFormatter {
+    static let loop: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
+}
+
 struct LoopItem: Identifiable {
     let id: String
+    let why: String
+    let keptAt: Date?
+    let reviewBy: Date?
+    let acceptedBy: String?
+    let checks: String?
+    let fixRounds: Int?
+    let updatedAt: Date?
+    let undoQueued: String?
+    let reviewVerdict: String?
     let title: String
     let detail: String
     let kind: String
@@ -90,6 +115,14 @@ struct LoopItem: Identifiable {
 
     init(_ j: CCJSON) {
         worktree = j["worktree"] as? String
+        why = j["why"] as? String ?? ""
+        let d = { (k: String) in (j[k] as? String).flatMap { ISO8601DateFormatter.loop.date(from: $0) } }
+        keptAt = d("keptAt"); reviewBy = d("reviewBy"); updatedAt = d("updatedAt")
+        acceptedBy = j["acceptedBy"] as? String
+        checks = j["checks"] as? String
+        fixRounds = (j["fixRounds"] as? NSNumber)?.intValue
+        undoQueued = j["undoQueued"] as? String
+        reviewVerdict = (j["review"] as? CCJSON)?["verdict"] as? String
         id = j["id"] as? String ?? ""
         title = j["title"] as? String ?? ""
         detail = j["detail"] as? String ?? ""
@@ -220,10 +253,33 @@ final class LoopStore: ObservableObject {
     func perform(_ args: [String], project: String? = nil, done: ((CCJSON) -> Void)? = nil) {
         queue.async {
             do {
-                let r = try self.runJSON(args, timeout: ["ship", "checks"].contains(args.first ?? "") ? 1800 : 60)
+                let r = try self.runJSON(args, timeout: ["ship", "checks", "undo"].contains(args.first ?? "") ? 1800 : 60)
                 DispatchQueue.main.async { done?(r); self.refresh(); if let project { self.refreshStatus(project) } }
             } catch {
                 DispatchQueue.main.async { self.message = (error as? CCFailure)?.message ?? "\(error)" }
+            }
+        }
+    }
+
+    /// Messages being processed by the Tell box, per project.
+    @Published var telling: Set<String> = []
+
+    func tell(_ project: String, _ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !telling.contains(project) else { return }
+        telling.insert(project)
+        // Show Jonathan's message right away; the engine logs it too.
+        if var st = status[project] {
+            var log = st["tell"] as? [CCJSON] ?? []
+            log.append(["from": "jonathan", "text": t, "at": ISO8601DateFormatter.loop.string(from: Date()), "pending": true])
+            st["tell"] = log; status[project] = st
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = self.runRaw(["tell", project, "--text", t], timeout: 420)
+            DispatchQueue.main.async {
+                self.telling.remove(project)
+                if r.code != 0 { self.message = "The loop couldn't take that message: \(r.err.split(separator: "\n").last.map(String.init) ?? "error")" }
+                self.refreshStatus(project)
             }
         }
     }
@@ -235,6 +291,7 @@ final class LoopStore: ObservableObject {
             DispatchQueue.main.async {
                 if self.projects != list { self.projects = list }
                 self.ensureRunners()
+                self.tidyPreviews()
                 self.checkEvents()
                 for id in self.watching { self.refreshStatus(id) }
             }
@@ -264,19 +321,42 @@ final class LoopStore: ObservableObject {
         SessionStore.shared?.sessions.first { Self.isRunner($0, p) && $0.isRunning }
     }
 
-    private func loopGroup() -> SessionGroup {
+    /// Loop terminals used to live in a "Loop" sidebar group. They're hidden now, so drop that group once it
+    /// holds nothing else (deleting a group never closes terminals).
+    private var groupCleaned = false
+    private func cleanOldGroup() {
+        guard !groupCleaned, let store = SessionStore.shared else { return }
+        groupCleaned = true
         let groups = GroupStore.shared
-        return groups.groups.first(where: { $0.name == "Loop" }) ?? groups.create("Loop")
+        guard let g = groups.groups.first(where: { $0.name == "Loop" }) else { return }
+        for s in store.sessions where Self.isLoopTerminal(s) { groups.forget(GroupKey.of(s)) }
+        if !groups.assignments.values.contains(g.id) { groups.delete(g) }
     }
 
-    /// Loop terminals (runners, previews) that aren't in any group yet go into "Loop".
-    /// One you've moved to another group yourself is left where you put it.
-    private func tidyGroups() {
-        guard let store = SessionStore.shared else { return }
-        let groups = GroupStore.shared
-        for s in store.sessions where Self.isLoopTerminal(s) && groups.assignments[GroupKey.of(s)] == nil {
-            groups.assign(GroupKey.of(s), to: loopGroup())
+    func previewSession(_ projectID: String) -> Session? {
+        SessionStore.shared?.sessions.first { s in
+            let c = s.spec.command
+            return c.contains("cc-loop.mjs") && (c.contains(" preview \(shellQuote(projectID))") || c.contains(" preview \(projectID)"))
         }
+    }
+
+    /// Preview terminals are hidden, so close one once its preview has ended (showing why, if it failed early).
+    private func tidyPreviews() {
+        guard let store = SessionStore.shared else { return }
+        for p in projects {
+            for s in store.sessions where s.spec.command.contains("cc-loop.mjs") && (s.spec.command.contains(" preview \(shellQuote(p.id))") || s.spec.command.contains(" preview \(p.id)")) {
+                guard Date().timeIntervalSince(s.started) > 20, runningPreview(p.id) == nil else { continue }
+                let tail = s.preview(lines: 8).joined(separator: "\n")
+                if tail.contains("NEEDS JONATHAN") || tail.contains("refusing") || tail.contains("failed") {
+                    message = "The preview stopped:\n" + tail.replacingOccurrences(of: "── session ended · shell ready ──", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                store.close(s)
+            }
+        }
+    }
+
+    func stopPreview(_ projectID: String) {
+        if let s = previewSession(projectID) { SessionStore.shared?.close(s) }
     }
 
     /// "Add pytest scaffolding and tests for trial distance helpers" → "Add pytest scaffolding and tests…"
@@ -304,9 +384,9 @@ final class LoopStore: ObservableObject {
             let previous = store.selection
             let s = store.launch(spec)
             store.selection = previous
-            GroupStore.shared.assign(GroupKey.of(s), to: loopGroup())
+            _ = s
         }
-        tidyGroups()
+        cleanOldGroup()
     }
 
     /// The preview the engine says is up (preview.json, written once the app answers; removed when it stops).
@@ -332,14 +412,19 @@ final class LoopStore: ObservableObject {
     }
 
     /// Runs the project's app on localhost (sandboxed) in its own terminal and opens the browser when it's up.
-    func startPreview(_ p: LoopProject, item: LoopItem?) {
+    /// `target`: an item id, "loop" (the loop's version) or nil (the base branch).
+    func startPreview(_ p: LoopProject, target: String?, label: String) {
         guard let store = SessionStore.shared, let node = nodePath else { message = "Node.js wasn't found; can't start a preview."; return }
+        if let pv = runningPreview(p.id) {
+            if pv.item == target { NSWorkspace.shared.open(pv.url); return }
+            stopPreview(p.id) // one preview at a time
+        }
         var cmd = "\(shellQuote(node)) \(shellQuote(scriptPath)) preview \(shellQuote(p.id))"
-        if let item { cmd += " " + shellQuote(item.id) }
+        if let target { cmd += " " + shellQuote(target) }
         cmd += " --open"
-        let name = "Preview · " + (item.map { Self.shortTitle($0.title) } ?? "\(p.name) (base branch)")
-        let s = store.launch(LaunchSpec(name: name, directory: p.folder, kind: .custom, model: "", modelLabel: "", command: cmd))
-        GroupStore.shared.assign(GroupKey.of(s), to: loopGroup())
+        let previous = store.selection
+        _ = store.launch(LaunchSpec(name: "Preview · " + Self.shortTitle(label), directory: p.folder, kind: .custom, model: "", modelLabel: "", command: cmd))
+        store.selection = previous
     }
 
     // MARK: notifications
@@ -400,8 +485,12 @@ final class LoopStore: ObservableObject {
             args = [action, try need("project"), try need("item")]
             if let r = str("reason") { args += ["--reason", r] }
         case "answer": args = ["answer", try need("project"), try need("item"), "--text", try need("text")]
-        case "ship", "discard", "merged":
-            throw CCFailure(code: "jonathan_only", message: "Pushing, opening PRs and discarding work are Jonathan's clicks in Command Center → Loop. Tell him the change is ready there.")
+        case "tell":
+            let r = try runJSON(["tell", try need("project"), "--text", try need("text")], timeout: 420)
+            DispatchQueue.main.async { self.refresh() }
+            return r
+        case "ship", "discard", "merged", "keep", "undo":
+            throw CCFailure(code: "jonathan_only", message: "Reviewing (keep / undo / discard), pushing and opening PRs are Jonathan's clicks in Command Center → Loop. Tell him what's there to look at.")
         default: throw CCFailure(code: "unknown_method", message: method)
         }
         let r = try runJSON(args, timeout: 60)
@@ -422,7 +511,7 @@ struct LoopSidebarRow: View {
                 Text(project.statusLine).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
             }
             Spacer(minLength: 4)
-            CountBadge(count: project.ready + project.needsYou + project.proposed)
+            CountBadge(count: project.toLookAt)
         }
     }
 }
@@ -434,40 +523,52 @@ func addLoopProject(store: SessionStore) {
     }
 }
 
+/// One screen per project: what the loop is doing, a box to talk to it, the loop's version, things to look at
+/// (none of which block it), ideas, what's next, and history.
 struct LoopProjectView: View {
     @ObservedObject var loop = LoopStore.shared
     @EnvironmentObject var store: SessionStore
     let id: String
+    @State private var tellText = ""
     @State private var newTitle = ""
-    @State private var newDetail = ""
     @State private var answers: [String: String] = [:]
     @State private var confirmShip: LoopItem?
     @State private var confirmDiscard: LoopItem?
+    @State private var confirmUndo: LoopItem?
+    @State private var undoReason = ""
     @State private var confirmStop = false
     @State private var diffText: String?
     @State private var diffTitle = ""
+    @State private var showHistory = false
 
     private var project: LoopProject? { loop.projects.first { $0.id == id } }
     private var st: CCJSON { loop.status[id] ?? [:] }
     private var items: [LoopItem] { (st["items"] as? [CCJSON] ?? []).map(LoopItem.init) }
     private var settings: CCJSON { st["settings"] as? CCJSON ?? [:] }
+    private var continuous: Bool { (settings["flow"] as? String) == "continuous" }
+    private var windowHours: Int { (settings["reviewWindowHours"] as? NSNumber)?.intValue ?? 24 }
+    private var base: String { settings["baseBranch"] as? String ?? "the base branch" }
 
     var body: some View {
         Group {
             if let p = project {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 18) {
                         header(p)
+                        explainer(p)
                         if let e = loop.engineProblem { banner(e, .red) }
                         if let e = st["settingsError"] as? String { banner(e, .orange) }
                         if let m = loop.message { banner(m, .orange, dismiss: { loop.message = nil }) }
-                        stats(p)
-                        needsYou(p)
-                        backlog(p)
-                        recent()
-                        lessons()
+                        tellBox(p)
+                        questions()
+                        if continuous { loopVersion(p) }
+                        toLookAt(p)
+                        ideas()
+                        upNext()
+                        history()
                     }
                     .padding(20)
+                    .frame(maxWidth: 900, alignment: .leading)
                 }
                 .navigationTitle("Loop · \(p.name)")
             } else {
@@ -487,22 +588,40 @@ struct LoopProjectView: View {
                 }
             }.padding(16).frame(minWidth: 760, minHeight: 520)
         }
+        .alert("Undo this change?", isPresented: Binding(get: { confirmUndo != nil }, set: { if !$0 { confirmUndo = nil } })) {
+            TextField("Why? (optional; the loop learns from it)", text: $undoReason)
+            Button("Undo", role: .destructive) {
+                if let it = confirmUndo {
+                    var args = ["undo", id, it.id]
+                    if !undoReason.trimmingCharacters(in: .whitespaces).isEmpty { args += ["--reason", undoReason] }
+                    loop.perform(args, project: id) { r in
+                        if (r["undone"] as? Bool) == false { loop.message = "Later changes build on “\(it.title)”, so the loop will take it out carefully as its next task." }
+                    }
+                }
+                confirmUndo = nil; undoReason = ""
+            }
+            Button("Cancel", role: .cancel) { confirmUndo = nil; undoReason = "" }
+        } message: {
+            Text("Takes “\(confirmUndo?.title ?? "")” out of the loop's version. The change itself is saved, and the loop remembers you didn't want it.")
+        }
         .confirmationDialog("Push and open a pull request?", isPresented: Binding(get: { confirmShip != nil }, set: { if !$0 { confirmShip = nil } })) {
             Button("Push & Open Draft PR") { if let it = confirmShip { loop.perform(["ship", id, it.id, "--confirm"], project: id) }; confirmShip = nil }
         } message: {
-            Text("This pushes branch \(confirmShip?.branch ?? "") to origin and opens a draft pull request into \(settings["baseBranch"] as? String ?? "the base branch") on GitHub, titled “\(confirmShip?.title ?? "")”. Nothing is merged.")
+            Text("This pushes branch \(confirmShip?.branch ?? "") to origin and opens a draft pull request into \(base) on GitHub, titled “\(confirmShip?.title ?? "")”. Nothing is merged.")
         }
         .confirmationDialog("Discard this change?", isPresented: Binding(get: { confirmDiscard != nil }, set: { if !$0 { confirmDiscard = nil } })) {
             Button("Discard", role: .destructive) { if let it = confirmDiscard { loop.perform(["discard", id, it.id], project: id) }; confirmDiscard = nil }
         } message: {
-            Text("Deletes \(confirmDiscard?.worktree != nil ? "its worktree (the uncommitted change)" : "the local branch \(confirmDiscard?.branch ?? "")") and marks “\(confirmDiscard?.title ?? "")” rejected. The loop records it as a lesson.")
+            Text("Deletes \(confirmDiscard?.worktree != nil ? "its folder (the uncommitted change)" : "the local branch \(confirmDiscard?.branch ?? "")") and marks “\(confirmDiscard?.title ?? "")” rejected. The loop records it as a lesson.")
         }
         .confirmationDialog("Turn off Loop mode for this project?", isPresented: $confirmStop) {
             Button("Turn Off", role: .destructive) { loop.perform(["stop", id], project: id) }
         } message: {
-            Text("The runner stops after its current step. Branches waiting for review and the backlog are kept.")
+            Text("The loop stops after its current step. Its version, ideas and history are kept; Start brings it back.")
         }
     }
+
+    // MARK: header & explainer
 
     @ViewBuilder private func header(_ p: LoopProject) -> some View {
         HStack(alignment: .center, spacing: 12) {
@@ -512,46 +631,52 @@ struct LoopProjectView: View {
                     Text(p.name).font(.title2.weight(.semibold))
                     StatusPill(activity: p.activity)
                 }
-                Text(p.statusLine).font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                Text(abbreviatePath(p.folder)).font(.caption).foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    if ["building", "scouting", "retro"].contains(p.phase) && p.running && !p.paused { ProgressView().controlSize(.small) }
+                    Text(p.statusLine).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
             Spacer()
-            if let pv = loop.runningPreview(id) {
-                Button { NSWorkspace.shared.open(pv.url) } label: { Label("Open Preview", systemImage: "safari") }
-                    .buttonStyle(.borderedProminent)
-                    .help("Open the running localhost preview (\(pv.url.absoluteString)) in your browser")
-            }
             if !p.enabled {
-                Button { loop.perform(["start", id], project: id) } label: { Label("Start Loop", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
+                Button { loop.perform(["start", id], project: id) } label: { Label("Start", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
+            } else if p.paused {
+                Button { loop.perform(["resume", id], project: id) } label: { Label("Resume", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
             } else {
-                if p.paused {
-                    Button { loop.perform(["resume", id], project: id) } label: { Label("Resume", systemImage: "play.fill") }
-                } else {
-                    Button { loop.perform(["pause", id], project: id) } label: { Label("Pause", systemImage: "pause.fill") }
-                }
-                Button { loop.perform(["wake", id], project: id) } label: { Label("Run Now", systemImage: "forward.fill") }.help("Start the next cycle now")
-                Button { confirmStop = true } label: { Image(systemName: "stop.fill") }.help("Turn Loop mode off")
+                Button { loop.perform(["pause", id], project: id) } label: { Label("Pause", systemImage: "pause.fill") }
             }
             Menu {
-                if let s = loop.runnerSession(p) { Button("Show Runner Terminal") { store.selection = .session(s.id) } }
-                Button("Edit Scope (SCOPE.md)") { NSWorkspace.shared.open(URL(fileURLWithPath: p.folder + "/.loop/SCOPE.md")) }
-                Button("Edit Checks (checks.sh)") { NSWorkspace.shared.open(URL(fileURLWithPath: p.folder + "/.loop/checks.sh")) }
-                Button("Edit Settings (loop.json)") { NSWorkspace.shared.open(URL(fileURLWithPath: p.folder + "/.loop/loop.json")) }
-                Button("Reveal .loop Folder") { reveal(p.folder + "/.loop") }
-                Button("Reveal Run Logs") { reveal(LoopStore.root + "/p/\(id)/runs") }
+                Button("Do the Next Step Now") { loop.perform(["wake", id], project: id) }
+                Button("Look for New Ideas Now") { loop.perform(["wake", id], project: id) }
+                if let s = loop.runnerSession(p) { Button("Show Activity Log") { store.selection = .session(s.id) } }
                 Divider()
-                if settings["preview"] is CCJSON {
-                    Button("Preview Base Branch on localhost") { loop.startPreview(p, item: nil) }
-                }
+                Button("Edit Scope (what to work on)…") { NSWorkspace.shared.open(URL(fileURLWithPath: p.folder + "/.loop/SCOPE.md")) }
+                Button("Edit Checks (checks.sh)…") { NSWorkspace.shared.open(URL(fileURLWithPath: p.folder + "/.loop/checks.sh")) }
+                Button("Edit Settings (loop.json)…") { NSWorkspace.shared.open(URL(fileURLWithPath: p.folder + "/.loop/loop.json")) }
                 Button("Test Checks Now") {
-                    loop.message = "Running .loop/checks.sh in a sandboxed worktree…"
+                    loop.message = "Running .loop/checks.sh on a fresh copy of \(base)…"
                     loop.perform(["checks", id], project: id) { r in
-                        loop.message = (r["pass"] as? Bool) == true ? "Checks passed on a fresh worktree of the base branch." : "Checks failed: \((r["tail"] as? String ?? "").suffix(600))"
+                        loop.message = (r["pass"] as? Bool) == true ? "Checks passed on a fresh copy of \(base)." : "Checks failed: \((r["tail"] as? String ?? "").suffix(600))"
                     }
                 }
-                Button("Scout for Ideas Now") { loop.perform(["wake", id], project: id) }
+                if settings["preview"] is CCJSON { Button("Preview \(base) (without the loop's changes)") { loop.startPreview(p, target: nil, label: "\(p.name) \(base)") } }
+                Divider()
+                Button("Reveal Run Logs") { reveal(LoopStore.root + "/p/\(id)/runs") }
+                if p.enabled { Button("Turn Off Loop Mode…") { confirmStop = true } }
             } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 34)
         }
+    }
+
+    @ViewBuilder private func explainer(_ p: LoopProject) -> some View {
+        let budget = (settings["dailyBudgetUSD"] as? NSNumber)?.doubleValue ?? 0
+        VStack(alignment: .leading, spacing: 4) {
+            if continuous {
+                Text("The loop keeps improving \(p.name) on its own. It takes the next idea, builds it in a private copy, tests it, gets an independent review, then adds it to **the loop's version** and moves on. Look at changes whenever you like; anything you haven't looked at is kept after \(windowHours)h. Your own branches are never touched.")
+            } else {
+                Text("The loop takes the next approved idea, builds it in a private copy, tests it and gets an independent review. Each finished change waits for you below.")
+            }
+            Text(String(format: "Spent today: $%.2f of $%.0f · building on %@", p.spendToday, budget, base)).foregroundStyle(.tertiary)
+        }
+        .font(.callout).foregroundStyle(.secondary)
     }
 
     private func banner(_ text: String, _ color: Color, dismiss: (() -> Void)? = nil) -> some View {
@@ -564,177 +689,14 @@ struct LoopProjectView: View {
         .padding(10).background(RoundedRectangle(cornerRadius: 10).fill(color.opacity(0.12)))
     }
 
-    @ViewBuilder private func stats(_ p: LoopProject) -> some View {
-        let budget = (settings["dailyBudgetUSD"] as? NSNumber)?.doubleValue ?? 0
-        HStack(spacing: 12) {
-            stat("Cycle", "\(p.cycle)")
-            stat("Spent today", String(format: "$%.2f / $%.0f", p.spendToday, budget), help: "API-equivalent estimate from Claude Code, not a bill")
-            stat("Waiting for you", "\(p.ready + p.needsYou + p.proposed)")
-            stat("Autonomy", "\((settings["autonomy"] as? NSNumber)?.intValue ?? 2) of 4", help: "1 propose only · 2 build approved · 3 + auto-approve low-risk small · 4 + medium")
-            stat("Base", settings["baseBranch"] as? String ?? "?")
-            stat("Gate", (settings["commit"] as? Bool) == false ? "No commits" : (settings["gate"] as? String) == "pr" ? "Auto PR" : "Your click")
-        }
-    }
-    private func stat(_ label: String, _ value: String, help: String = "") -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.headline.monospacedDigit()).lineLimit(1)
-        }
-        .padding(10).frame(maxWidth: .infinity, alignment: .leading).glowCard().help(help)
-    }
-
-    private func section<Content: View>(_ title: String, _ count: Int? = nil, @ViewBuilder _ content: () -> Content) -> some View {
+    private func section<Content: View>(_ title: String, _ count: Int? = nil, subtitle: String? = nil, @ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack { Text(title).font(.headline); if let count { CountBadge(count: count) } }
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.headline)
+                if let count { CountBadge(count: count) }
+                if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
+            }
             content()
-        }
-    }
-
-    private func meta(_ it: LoopItem) -> String {
-        [it.kind, "size \(it.size)", "\(it.risk) risk", it.source == "scout" ? "from scout" : "from \(it.source)", it.attempts > 0 ? "\(it.attempts) attempt(s)" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    @ViewBuilder private func needsYou(_ p: LoopProject) -> some View {
-        let ready = items.filter { $0.status == "ready" }
-        let blocked = items.filter { $0.status == "needs_jonathan" }
-        let proposed = items.filter { $0.status == "proposed" }
-        let shipped = items.filter { $0.status == "shipped" }
-        if !(ready.isEmpty && blocked.isEmpty && proposed.isEmpty && shipped.isEmpty) {
-            section("Needs you", ready.count + blocked.count + proposed.count) {
-                ForEach(ready) { it in
-                    card {
-                        Text(it.title).font(.body.weight(.semibold))
-                        if let s = it.summary { Text(s).font(.callout).foregroundStyle(.secondary) }
-                        Text(it.worktree != nil ? "Checks passed · independent review passed · uncommitted, in its own worktree" : "Checks passed · independent review passed · branch \(it.branch ?? "")").font(.caption).foregroundStyle(.secondary)
-                        ForEach(it.reviewFindings, id: \.self) { f in Text("• " + f).font(.caption).foregroundStyle(.tertiary) }
-                        HStack {
-                            Button("View Diff") { showDiff(it) }
-                            if settings["preview"] is CCJSON {
-                                if let pv = loop.runningPreview(id), pv.item == it.id {
-                                    Button("Open Preview") { NSWorkspace.shared.open(pv.url) }
-                                        .help("This change is already running at \(pv.url.absoluteString). Opens it in your browser.")
-                                } else {
-                                    Button("Preview on localhost") { loop.startPreview(p, item: it) }
-                                        .help("Runs the app from this change on localhost, sandboxed: local test database, no network but localhost. Ctrl-C in its terminal stops it.")
-                                }
-                            }
-                            if let wt = it.worktree {
-                                Button("Open Worktree") { reveal(wt) }.buttonStyle(.borderedProminent).help(wt)
-                                Button("Terminal Here") {
-                                    let prev = store.selection
-                                    _ = store.launch(LaunchSpec(name: "Loop review · \(it.title.prefix(30))", directory: wt, kind: .shell, model: "", modelLabel: "", command: ""))
-                                    _ = prev
-                                }
-                            } else {
-                                Button("Push & Open PR…") { confirmShip = it }.buttonStyle(.borderedProminent)
-                                Button("Mark Merged") { loop.perform(["merged", id, it.id], project: id) }.help("You merged it yourself")
-                            }
-                            Spacer()
-                            Button("Discard…", role: .destructive) { confirmDiscard = it }
-                        }
-                    }
-                }
-                ForEach(blocked) { it in
-                    card {
-                        Text(it.title).font(.body.weight(.semibold))
-                        Label(it.blocker ?? "Needs your input", systemImage: "hand.raised.fill").font(.callout).foregroundStyle(.orange)
-                        HStack {
-                            TextField("Your answer (goes to the builder as a note)", text: Binding(get: { answers[it.id] ?? "" }, set: { answers[it.id] = $0 }))
-                                .textFieldStyle(.roundedBorder)
-                            Button("Send & Retry") {
-                                let t = answers[it.id] ?? ""
-                                guard !t.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-                                loop.perform(["answer", id, it.id, "--text", t], project: id); answers[it.id] = nil
-                            }
-                            Button("Park") { loop.perform(["park", id, it.id], project: id) }
-                        }
-                    }
-                }
-                ForEach(proposed) { it in
-                    card {
-                        Text(it.title).font(.body.weight(.semibold))
-                        if !it.detail.isEmpty { Text(it.detail).font(.callout).foregroundStyle(.secondary) }
-                        Text(meta(it)).font(.caption).foregroundStyle(.tertiary)
-                        HStack {
-                            Button("Approve") { loop.perform(["approve", id, it.id], project: id) }.buttonStyle(.borderedProminent)
-                            Button("Reject") { loop.perform(["reject", id, it.id], project: id) }
-                        }
-                    }
-                }
-                ForEach(shipped) { it in
-                    card {
-                        Text(it.title).font(.body.weight(.semibold))
-                        HStack {
-                            Text("Pull request open; the loop marks it done when it's merged.").font(.caption).foregroundStyle(.secondary)
-                            if let u = it.prUrl, let url = URL(string: u) { Link("Open PR", destination: url).font(.caption) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func backlog(_ p: LoopProject) -> some View {
-        let rest = items.filter { ["approved", "building", "failed", "parked"].contains($0.status) }
-            .sorted { ($0.status == "building" ? 1 : 0, $0.priority) > ($1.status == "building" ? 1 : 0, $1.priority) }
-        section("Backlog", rest.count) {
-            card {
-                HStack {
-                    TextField("Add an item for the loop to build", text: $newTitle).textFieldStyle(.roundedBorder)
-                    Button("Add") {
-                        let t = newTitle.trimmingCharacters(in: .whitespaces)
-                        guard !t.isEmpty else { return }
-                        var args = ["add", id, "--title", t]
-                        if !newDetail.isEmpty { args += ["--detail", newDetail] }
-                        loop.perform(args, project: id); newTitle = ""; newDetail = ""
-                    }.disabled(newTitle.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-                TextField("Details (optional): what done looks like", text: $newDetail, axis: .vertical).textFieldStyle(.roundedBorder).lineLimit(1...4)
-            }
-            ForEach(rest) { it in
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: icon(it.status)).foregroundStyle(color(it.status)).frame(width: 16)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(it.title)
-                        Text(meta(it) + (it.notes.last.map { " · " + $0 } ?? "")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    Spacer()
-                    if it.status == "failed" || it.status == "parked" { Button("Retry") { loop.perform(["approve", id, it.id], project: id) } }
-                    if it.status != "building" { Button("Remove") { loop.perform(["reject", id, it.id], project: id) }.buttonStyle(.borderless).foregroundStyle(.secondary) }
-                }
-                .padding(.vertical, 2)
-            }
-        }
-    }
-
-    private func icon(_ s: String) -> String {
-        switch s { case "building": return "hammer.fill"; case "failed": return "xmark.octagon.fill"; case "parked": return "parkingsign.circle"; default: return "circle" }
-    }
-    private func color(_ s: String) -> Color {
-        switch s { case "building": return Theme.accent; case "failed": return .red; case "parked": return .gray; default: return .secondary }
-    }
-
-    @ViewBuilder private func recent() -> some View {
-        let runs = st["recentRuns"] as? [CCJSON] ?? []
-        if !runs.isEmpty {
-            section("Recent cycles") {
-                ForEach(Array(runs.enumerated()), id: \.offset) { _, r in
-                    HStack {
-                        Text(r["run"] as? String ?? "").font(.caption.monospaced()).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
-                        Text((r["title"] as? String).map { "\($0): " } ?? "").font(.caption) + Text(r["outcome"] as? String ?? (r["kind"] as? String ?? "")).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        if let c = (r["cost"] as? NSNumber)?.doubleValue { Text(String(format: "$%.2f", c)).font(.caption.monospacedDigit()).foregroundStyle(.tertiary) }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func lessons() -> some View {
-        if let l = st["lessons"] as? String, !l.isEmpty {
-            section("What the loop has learned") {
-                Text(l).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            }
         }
     }
 
@@ -743,12 +705,321 @@ struct LoopProjectView: View {
             .padding(12).frame(maxWidth: .infinity, alignment: .leading).glowCard()
     }
 
-    private func showDiff(_ it: LoopItem) {
-        diffTitle = it.title
-        let pid = id
+    // MARK: tell the loop
+
+    @ViewBuilder private func tellBox(_ p: LoopProject) -> some View {
+        let log = Array((st["tell"] as? [CCJSON] ?? []).suffix(8))
+        let busy = loop.telling.contains(id)
+        card {
+            Label("Tell the loop", systemImage: "bubble.left.and.bubble.right").font(.headline)
+            if log.isEmpty {
+                Text("Ask it anything or tell it what you want, in plain English. For example: “focus on the search page next”, “why did you skip the login tests?”, “add a test for the review workflow”, “pause until Monday”.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(Array(log.enumerated()), id: \.offset) { _, m in tellMessage(m) }
+            if busy {
+                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Thinking…").font(.caption).foregroundStyle(.secondary) }
+            }
+            HStack(alignment: .bottom) {
+                TextField("Message the loop…", text: $tellText, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).lineLimit(1...5)
+                    .onSubmit { send() }
+                    .disabled(busy)
+                Button("Send") { send() }.buttonStyle(.borderedProminent)
+                    .disabled(busy || tellText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private func send() {
+        let t = tellText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        loop.tell(id, t); tellText = ""
+    }
+
+    @ViewBuilder private func tellMessage(_ m: CCJSON) -> some View {
+        let mine = (m["from"] as? String) == "jonathan"
+        HStack {
+            if mine { Spacer(minLength: 60) }
+            VStack(alignment: mine ? .trailing : .leading, spacing: 3) {
+                Text(m["text"] as? String ?? "")
+                    .font(.callout).textSelection(.enabled)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(mine ? Theme.accent.opacity(0.18) : Color.secondary.opacity(0.12)))
+                ForEach(m["applied"] as? [String] ?? [], id: \.self) { a in
+                    Label(a, systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !mine { Spacer(minLength: 60) }
+        }
+    }
+
+    // MARK: questions (the only thing that holds an item up)
+
+    @ViewBuilder private func questions() -> some View {
+        let blocked = items.filter { $0.status == "needs_jonathan" }
+        if !blocked.isEmpty {
+            section("The loop has a question", blocked.count, subtitle: "It's working on other things meanwhile") {
+                ForEach(blocked) { it in
+                    card {
+                        Text(it.title).font(.body.weight(.semibold))
+                        Label(it.blocker ?? "Needs your input", systemImage: "questionmark.bubble.fill").font(.callout).foregroundStyle(.orange)
+                        HStack {
+                            TextField("Your answer", text: Binding(get: { answers[it.id] ?? "" }, set: { answers[it.id] = $0 })).textFieldStyle(.roundedBorder)
+                            Button("Send") {
+                                let t = answers[it.id] ?? ""
+                                guard !t.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                                loop.perform(["answer", id, it.id, "--text", t], project: id); answers[it.id] = nil
+                            }
+                            Button("Skip It") { loop.perform(["reject", id, it.id, "--reason", "skipped instead of answering"], project: id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: the loop's version
+
+    @ViewBuilder private func loopVersion(_ p: LoopProject) -> some View {
+        let lv = st["loopVersion"] as? CCJSON
+        let n = (lv?["changes"] as? NSNumber)?.intValue ?? 0
+        let pv = loop.runningPreview(id)
+        let retro = st["lastRetro"] as? CCJSON
+        card {
+            HStack(alignment: .firstTextBaseline) {
+                Label("The loop's version", systemImage: "square.stack.3d.up.fill").font(.headline)
+                Text(n == 0 ? "no changes yet" : "\(base) + \(n) change\(n == 1 ? "" : "s")").font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                if settings["preview"] is CCJSON {
+                    if let pv {
+                        Button { NSWorkspace.shared.open(pv.url) } label: { Label("Open Preview", systemImage: "safari") }.buttonStyle(.borderedProminent)
+                        Button("Stop Preview") { loop.stopPreview(id) }
+                    } else {
+                        Button { loop.startPreview(p, target: "loop", label: "\(p.name) (loop's version)") } label: { Label("Try It", systemImage: "play.rectangle") }
+                            .buttonStyle(.borderedProminent).disabled(lv == nil)
+                            .help("Runs the loop's version of the app on localhost and opens it in your browser")
+                    }
+                }
+                Button("See All Changes") { showText("All changes in the loop's version", ["loopdiff", id]) }.disabled(n == 0)
+                Button("Save as Patch…") { savePatch(p) }.disabled(n == 0)
+                    .help("One patch file with every change, to apply to your own branch with git apply")
+                if let f = lv?["folder"] as? String { Button("Open Folder") { reveal(f) } }
+            }
+            if let retro {
+                let ok = (retro["checksPass"] as? Bool) ?? true
+                Label {
+                    Text("Last check-up: ").bold() + Text(retro["assessment"] as? String ?? "")
+                } icon: { Image(systemName: ok ? "checkmark.seal" : "exclamationmark.triangle").foregroundStyle(ok ? .green : .orange) }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func savePatch(_ p: LoopProject) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(p.id)-loop.patch"
+        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        loop.perform(["export", id, "--out", url.path], project: id) { r in
+            loop.message = "Saved \((r["changes"] as? NSNumber)?.intValue ?? 0) change(s) to \(abbreviatePath(url.path)). Apply it on a branch with: git apply \"\(url.lastPathComponent)\""
+        }
+    }
+
+    // MARK: changes to look at
+
+    @ViewBuilder private func toLookAt(_ p: LoopProject) -> some View {
+        let kept = items.filter { $0.status == "kept" }.sorted { ($0.keptAt ?? .distantPast) > ($1.keptAt ?? .distantPast) }
+        let ready = items.filter { $0.status == "ready" }
+        let shipped = items.filter { $0.status == "shipped" }
+        if !kept.isEmpty || !ready.isEmpty || !shipped.isEmpty {
+            section(continuous ? "Changes to look at" : "Ready for you", kept.count + ready.count,
+                    subtitle: continuous ? "Optional: the loop doesn't wait for these" : nil) {
+                ForEach(kept) { it in keptCard(it) }
+                ForEach(ready) { it in readyCard(p, it) }
+                ForEach(shipped) { it in
+                    card {
+                        Text(it.title).font(.body.weight(.semibold))
+                        HStack {
+                            Text("Pull request open; marked done when it's merged.").font(.caption).foregroundStyle(.secondary)
+                            if let u = it.prUrl, let url = URL(string: u) { Link("Open PR", destination: url).font(.caption) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func checkedLine(_ it: LoopItem) -> String {
+        var parts: [String] = []
+        if let c = it.checks { parts.append("tests \(c)") }
+        parts.append(it.reviewFindings.contains { !$0.hasPrefix("minor") } ? "reviewer had notes" : "reviewer approved")
+        if let r = it.fixRounds, r > 0 { parts.append("\(r) fix round\(r == 1 ? "" : "s")") }
+        parts.append("\(it.risk) risk")
+        return parts.joined(separator: " · ")
+    }
+
+    private func timeLeft(_ d: Date?) -> String {
+        guard let d else { return "" }
+        let h = d.timeIntervalSinceNow / 3600
+        if h <= 0 { return "kept at the next step" }
+        return h >= 1 ? "kept automatically in \(Int(h.rounded()))h" : "kept automatically in \(max(1, Int((h * 60).rounded())))m"
+    }
+
+    @ViewBuilder private func keptCard(_ it: LoopItem) -> some View {
+        card {
+            HStack(alignment: .firstTextBaseline) {
+                Text(it.title).font(.body.weight(.semibold))
+                Spacer()
+                Text(timeLeft(it.reviewBy)).font(.caption).foregroundStyle(.tertiary)
+            }
+            if let s = it.summary, !s.isEmpty { Text(s).font(.callout) }
+            if !it.why.isEmpty { (Text("Why: ").bold() + Text(it.why)).font(.caption).foregroundStyle(.secondary) }
+            Label(checkedLine(it), systemImage: "checkmark.shield").font(.caption).foregroundStyle(.secondary)
+            if it.undoQueued != nil { Label("Being taken out as the loop's next task", systemImage: "arrow.uturn.backward").font(.caption).foregroundStyle(.orange) }
+            HStack {
+                Button("See the Code") { showText(it.title, ["diff", id, it.id]) }
+                Spacer()
+                Button { loop.perform(["keep", id, it.id], project: id) } label: { Label("Looks Good", systemImage: "hand.thumbsup") }
+                Button(role: .destructive) { confirmUndo = it } label: { Label("Undo…", systemImage: "arrow.uturn.backward") }
+                    .disabled(it.undoQueued != nil)
+            }
+        }
+    }
+
+    @ViewBuilder private func readyCard(_ p: LoopProject, _ it: LoopItem) -> some View {
+        card {
+            Text(it.title).font(.body.weight(.semibold))
+            if let s = it.summary { Text(s).font(.callout).foregroundStyle(.secondary) }
+            Label(checkedLine(it), systemImage: "checkmark.shield").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("See the Code") { showText(it.title, ["diff", id, it.id]) }
+                if settings["preview"] is CCJSON { Button("Try It") { loop.startPreview(p, target: it.id, label: it.title) } }
+                if let wt = it.worktree {
+                    Button("Open Folder") { reveal(wt) }
+                } else {
+                    Button("Push & Open PR…") { confirmShip = it }.buttonStyle(.borderedProminent)
+                    Button("Mark Merged") { loop.perform(["merged", id, it.id], project: id) }.help("You merged it yourself")
+                }
+                Spacer()
+                Button("Discard…", role: .destructive) { confirmDiscard = it }
+            }
+        }
+    }
+
+    // MARK: ideas
+
+    @ViewBuilder private func ideas() -> some View {
+        let proposed = items.filter { $0.status == "proposed" }
+        if !proposed.isEmpty {
+            section("Ideas", proposed.count, subtitle: continuous ? "Approve to start sooner; non-risky ones start on their own after \(windowHours)h" : "Approve the ones you want built") {
+                ForEach(proposed) { it in
+                    card {
+                        Text(it.title).font(.body.weight(.semibold))
+                        if !it.why.isEmpty { Text(it.why).font(.callout).foregroundStyle(.secondary) }
+                        else if !it.detail.isEmpty { Text(it.detail).font(.callout).foregroundStyle(.secondary).lineLimit(3) }
+                        HStack {
+                            Text("\(it.size == "S" ? "small" : it.size == "M" ? "medium" : "large") · \(it.risk) risk · from \(it.source == "scout" ? "the loop" : it.source)\(continuous && it.risk == "high" ? " · waits for you (high risk)" : "")")
+                                .font(.caption).foregroundStyle(.tertiary)
+                            Spacer()
+                            Button("Approve") { loop.perform(["approve", id, it.id], project: id) }.buttonStyle(.borderedProminent)
+                            Button("Skip") { loop.perform(["reject", id, it.id], project: id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: up next
+
+    @ViewBuilder private func upNext() -> some View {
+        let queue = items.filter { ["building", "approved"].contains($0.status) }
+            .sorted { ($0.status == "building" ? 1 : 0, $0.priority) > ($1.status == "building" ? 1 : 0, $1.priority) }
+        section("Up next", queue.count) {
+            card {
+                HStack {
+                    TextField("Add something for the loop to do", text: $newTitle).textFieldStyle(.roundedBorder).onSubmit { addItem() }
+                    Button("Add") { addItem() }.disabled(newTitle.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if queue.isEmpty { Text("Nothing queued. The loop looks for new ideas when it runs low.").font(.caption).foregroundStyle(.secondary) }
+                ForEach(queue) { it in
+                    HStack(alignment: .top, spacing: 10) {
+                        if it.status == "building" { ProgressView().controlSize(.small).frame(width: 16) }
+                        else { Image(systemName: "circle").foregroundStyle(.secondary).frame(width: 16) }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(it.title).fontWeight(it.status == "building" ? .semibold : .regular)
+                            if it.status == "building" { Text("Working on it now").font(.caption).foregroundStyle(Theme.accent) }
+                            else if let n = it.notes.last, it.attempts > 0 { Text(n).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                        }
+                        Spacer()
+                        if it.status != "building" { Button("Remove") { loop.perform(["reject", id, it.id], project: id) }.buttonStyle(.borderless).foregroundStyle(.secondary) }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func addItem() {
+        let t = newTitle.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return }
+        loop.perform(["add", id, "--title", t], project: id); newTitle = ""
+    }
+
+    // MARK: history
+
+    @ViewBuilder private func history() -> some View {
+        let done = items.filter { ["accepted", "undone", "failed", "rejected", "done", "parked"].contains($0.status) }
+            .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+        DisclosureGroup(isExpanded: $showHistory) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(done.prefix(25)) { it in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: historyIcon(it)).foregroundStyle(historyColor(it)).frame(width: 16)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(it.title)
+                            Text(historyLine(it)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        Spacer()
+                        if ["failed", "parked"].contains(it.status) { Button("Try Again") { loop.perform(["approve", id, it.id], project: id) }.buttonStyle(.borderless) }
+                        if it.status == "accepted" && continuous { Button("Undo…") { confirmUndo = it }.buttonStyle(.borderless) }
+                    }
+                }
+                if let l = st["lessons"] as? String, !l.isEmpty {
+                    Text("What the loop has learned").font(.subheadline.weight(.semibold)).padding(.top, 6)
+                    Text(l).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("History & what it learned").font(.headline)
+        }
+    }
+
+    private func historyIcon(_ it: LoopItem) -> String {
+        switch it.status { case "accepted", "done": return "checkmark.circle.fill"; case "undone": return "arrow.uturn.backward.circle"; case "failed": return "xmark.octagon"; default: return "minus.circle" }
+    }
+    private func historyColor(_ it: LoopItem) -> Color {
+        switch it.status { case "accepted", "done": return .green; case "failed": return .red; case "undone": return .orange; default: return .secondary }
+    }
+    private func historyLine(_ it: LoopItem) -> String {
+        switch it.status {
+        case "accepted": return it.acceptedBy == "auto" ? "Kept automatically (not reviewed in time)" : "You kept it"
+        case "undone": return "You took it out" + (it.notes.last.map { " · \($0)" } ?? "")
+        case "done": return "Now part of \(base)"
+        case "failed": return "The loop gave up" + (it.notes.last.map { " · \($0)" } ?? "")
+        case "rejected": return "Skipped" + (it.notes.last.map { " · \($0)" } ?? "")
+        default: return it.status
+        }
+    }
+
+    private func showText(_ title: String, _ args: [String]) {
+        diffTitle = title
         DispatchQueue.global().async {
-            let r = LoopStore.shared.runRaw(["diff", pid, it.id], timeout: 30)
-            DispatchQueue.main.async { diffText = r.code == 0 ? r.out : "Couldn't load the diff: \(r.err)" }
+            let r = LoopStore.shared.runRaw(args, timeout: 30)
+            DispatchQueue.main.async { diffText = r.code == 0 ? r.out : "Couldn't load it: \(r.err)" }
         }
     }
 }
