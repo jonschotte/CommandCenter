@@ -67,12 +67,33 @@ clean checkout, never your project folder.
 The runner and preview terminals are hidden from the sidebar and dashboard; the panel's ⋯ menu has *Show Activity Log*.
 
 Each cycle: pick the top approved backlog item (or scout for ideas when the backlog runs low) → fresh git worktree →
-Claude Code builder with Claude Code's sandbox on (writes only in the worktree, no network, never prompts) → the
+builder (Claude Code or Codex, sandboxed: writes only in the worktree, no network, never prompts) → the
 project's checks, run by the engine under `sandbox-exec` (the builder can't change them) → guards (protected paths,
 secret patterns, size limit) → an independent read-only reviewer → commit on a local `loop/…` branch → **Needs you**.
 Nothing is pushed or merged unless you click **Push & Open PR…** (draft PR) or set `"gate": "pr"`.
-It stops building while `maxPendingReview` changes wait, pauses itself after repeated failures, honors a daily budget
-(Claude Code's API-equivalent estimate), and obeys Chief's model policy (area `jobs` must allow Claude Code).
+It stops building while `maxPendingReview` changes wait, pauses itself after repeated failures, honors daily limits
+(below), and obeys Chief's model policy.
+
+- **Engines: Claude Code or Codex.** Chief's model policy decides: the loop uses the first of `claude-code` / `codex`
+  in area `jobs`'s allow list that is available (Codex: the binary resolves via `CODEX_BIN` → the ChatGPT app's
+  `codex-cli/bin/codex` → `codex` on PATH, and `codex login status` says logged in). An engine not on the list is
+  never used, and there is no silent fallback: if none is usable the loop waits and says why. The model comes from
+  `loop.json` `model` / `reviewModel` (a string = Claude Code only; `{"claude-code": "…", "codex": "…"}` per engine),
+  else the policy's model for that engine, else the engine's default. Pin an engine with `"engine"` (and optionally a
+  different `"reviewEngine"`, for an independent second opinion); a pin the policy doesn't allow makes the loop wait.
+  Scout, check-up and Tell use the builder's engine. The panel shows the engines and models in use. Commits and PRs
+  name the engines actually used (the Claude co-author trailer only when Claude Code built the change).
+- **Codex runs** (`codex exec --json`): builder and fix rounds get `-s workspace-write -C <worktree>` (writes in the
+  worktree and temp only; network off, also forced with `sandbox_workspace_write.network_access=false`); scout,
+  reviewer, check-up and Tell get `-s read-only`. Always `approval_policy="never"`, `--ignore-user-config`,
+  `--ignore-rules`, `--ephemeral`, `--web-search disabled`, `--no-subagents`, and browser, computer use, apps, plugins,
+  hooks and goals disabled. Structured results use `--output-schema` (made strict: optional fields become nullable).
+  A fix round is a fresh run with the task restated, not a resume.
+- **Daily limits.** Each applies to the engine it measures: `dailyBudgetUSD` (Claude Code's API-equivalent estimate;
+  `runBudgetUSD` caps one Claude run). Codex runs on the ChatGPT plan and reports tokens, not dollars, so it gets
+  `dailyCodexRuns` (40) and `dailyCodexTokens` (30M, input incl. cached + output, as Codex reports per run); set
+  either to `null` to turn it off. A single Codex run has no token cap (Codex has no such flag): its timeout bounds it.
+  Limits are checked before each step, so one step can go a little past them.
 
 - **Preview on localhost** (on a ready change, or the base branch from the ⋯ menu): runs the app from that worktree on a
   free localhost port in its own terminal, sandboxed like the checks (writes only in the worktree, network to localhost
@@ -81,7 +102,7 @@ It stops building while `maxPendingReview` changes wait, pauses itself after rep
 - `"commit": false` in `loop.json`: the loop never commits or branches; a finished change stays uncommitted in its own
   worktree (Open Worktree / Terminal Here / Preview / Discard).
 - Engine: `Loop/cc-loop.mjs` (zero-dependency Node, bundled at `Contents/Resources/loop/`, shim `~/.local/bin/cc-loop`).
-  It is the only writer of `~/.commandcenter/loop/`. Tests: `node Loop/test-loop.mjs` (stand-in Claude, no cost).
+  It is the only writer of `~/.commandcenter/loop/`. Tests: `node Loop/test-loop.mjs` (stand-in Claude, Codex and ChiefHost; no cost).
 - **Preview data from a dev database**: `preview.secrets` (`{"VAR": "keychain:<service>"}`) reads credentials from your login Keychain at launch and hands them only to the app (never to setup, the builder or checks; never printed or saved). `preview.networkPorts` (e.g. `[3306]`) lets the app reach those TCP ports; all other traffic stays localhost-only. `preview.denyEnv` (e.g. `{"RDS_DB_NAME": ["curova"]}`) refuses to start if a value is forbidden, such as a production database name.
 - **Open Preview**: when a preview is running, the project header and that change's card show *Open Preview* (and the preview terminal's right-click menu has *Open Preview in Browser*) instead of starting a second copy.
 - Runner: one hidden terminal per enabled project (`<Project> · Runner`, running `cc-loop run <id>`); the app restarts it if it dies. Runners are found by their command, so renaming one is safe. A preview terminal is closed when its preview ends.

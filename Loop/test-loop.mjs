@@ -309,6 +309,88 @@ ok(L.secretHits("+KEY='AKIAABCDEFGHIJKLMNOP'\n").length === 1 && L.secretHits("-
   ok(fs.existsSync(path.join(st.loopVersion.folder, "b.py")) && fs.readFileSync(path.join(st.loopVersion.folder, "a.py"), "utf8").includes("hello"), "rebase: kept change carried over");
 }
 
+// 16. engines: Codex chosen by Chief's model policy (stand-in ChiefHost + stand-in Codex)
+{
+  const policyStub = path.join(tmp, "chiefhost-stub.mjs");
+  fs.writeFileSync(policyStub, "#!/usr/bin/env node\nprocess.stdout.write(process.env.STUB_POLICY || '{}');\n"); fs.chmodSync(policyStub, 0o755);
+  process.env.CHIEFHOST_BIN = policyStub;
+  process.env.CODEX_BIN = path.join(here, "test-stub-codex.mjs"); fs.chmodSync(process.env.CODEX_BIN, 0o755);
+  process.env.CC_LOOP_SKIP_POLICY = "";
+  const policy = (allow, models = {}) => { process.env.STUB_POLICY = JSON.stringify({ policyError: null, areas: { jobs: { allow } }, areaList: [{ id: "jobs", allow, models }] }); };
+  const stubLines = () => fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const lastOf = (stage) => stubLines().filter((x) => x.stage === stage).pop();
+  const flag = (a, f) => a[a.indexOf(f) + 1];
+  scen("");
+
+  // strict schema helper
+  const ss = L.strictSchema({ type: "object", required: ["a"], properties: { a: { type: "string" }, b: { type: "integer" }, c: { enum: ["x", "y"] }, d: { type: "array", items: { type: "object", required: [], properties: { e: { type: "string" } } } } } });
+  ok(ss.additionalProperties === false && ss.required.join() === "a,b,c,d" && ss.properties.b.type.join() === "integer,null" && ss.properties.c.enum.includes(null)
+    && ss.properties.d.type.join() === "array,null" && ss.properties.d.items.required.join() === "e" && ss.properties.d.items.additionalProperties === false, "strictSchema closes objects, optional → nullable");
+  ok(JSON.stringify(L.stripNulls({ a: 1, b: null, c: [{ d: null, e: 2 }] })) === '{"a":1,"c":[{"e":2}]}', "stripNulls");
+
+  // a. policy allows only Codex → builder, reviewer: Codex; model from the policy; Claude's string model ignored
+  policy(["codex"], { codex: "gpt-test", "claude-code": null });
+  const { d, id } = setup("codex-only", { model: "opus" });
+  const it = json("add", id, "Make greet say hello").added;
+  const r = json("cycle", id);
+  const x = items(id).find((i) => i.id === it.id);
+  ok(r.did === "built" && x.status === "ready" && x.engine === "codex" && x.reviewEngine === "codex", `codex: built and reviewed by Codex (${r.did}/${x.status}/${x.engine})`);
+  const b = lastOf("build-1"), rv = lastOf("review-1");
+  ok(b?.engine === "codex" && flag(b.args, "-s") === "workspace-write" && flag(b.args, "-C").endsWith(path.join(id, "worktrees", "0001")), "codex builder: workspace-write in the change's worktree");
+  ok(b.args.includes('approval_policy="never"') && b.args.includes("sandbox_workspace_write.network_access=false") && b.args.includes("--ignore-user-config")
+    && b.args.includes("--ignore-rules") && flag(b.args, "--web-search") === "disabled" && b.args.includes("computer_use") && b.args.includes("browser_use") && b.args.includes("hooks"), "codex builder: never asks, network off, user config/rules/browser/computer/hooks off");
+  ok(flag(b.args, "-m") === "gpt-test" && !b.args.includes("opus"), "codex: model from the policy; loop.json's Claude model not passed to Codex");
+  ok(rv?.engine === "codex" && flag(rv.args, "-s") === "read-only", "codex reviewer: read-only");
+  const msg = g(d, "log", "-1", "--format=%B", x.branch);
+  ok(msg.includes("Built with Codex (gpt-test)") && !msg.includes("Co-Authored-By: Claude"), "codex: commit names Codex, no Claude trailer");
+  const st = json("status", id);
+  ok(st.codexRunsToday === 2 && st.codexTokensToday === 2100 && st.spendToday === 0, `codex: 2 runs / 2100 tokens counted, $0 (got ${st.codexRunsToday}/${st.codexTokensToday}/${st.spendToday})`);
+  ok(st.engines?.build === "codex" && st.engines?.buildModel === "gpt-test", "status shows the engines in use");
+  ok(fs.readFileSync(path.join(process.env.CC_LOOP_DIR, "p", id, "lessons.md"), "utf8").includes("greet lives in a.py"), "codex: structured result parsed (lesson saved)");
+
+  // b. daily Codex run cap stops the loop
+  fs.writeFileSync(path.join(d, ".loop", "loop.json"), JSON.stringify({ baseBranch: "main", autonomy: 2, dailyCodexRuns: 2, maxPendingReview: 9 }));
+  json("add", id, "Second thing");
+  const rc = json("cycle", id);
+  ok(rc.did === "waiting" && /Codex limit of 2 runs/.test(rc.reason), `codex: daily run cap (${rc.reason})`);
+  fs.writeFileSync(path.join(d, ".loop", "loop.json"), JSON.stringify({ baseBranch: "main", autonomy: 2, dailyCodexTokens: 1000, maxPendingReview: 9 }));
+  ok(/Codex limit of 1,000 tokens/.test(json("cycle", id).reason || ""), "codex: daily token cap");
+
+  // c. policy order decides; a pin is honored only if allowed; separate review engine
+  const { id: id2 } = setup("order");
+  json("add", id2, "Make greet say hello");
+  policy(["claude-code", "codex"]);
+  json("cycle", id2);
+  ok(lastOf("build-1").engine !== "codex", "policy order: claude-code first → Claude Code builds");
+  const { d: d3, id: id3 } = setup("pinned", { engine: "codex", reviewEngine: "claude-code" });
+  json("add", id3, "Make greet say hello");
+  json("cycle", id3);
+  const x3 = items(id3)[0];
+  ok(lastOf("build-1").engine === "codex" && lastOf("review-1").engine !== "codex" && x3.status === "ready", "pin: Codex builds, Claude Code reviews");
+  const m3 = g(d3, "log", "-1", "--format=%B", x3.branch);
+  ok(m3.includes("Built with Codex") && m3.includes("review by Claude Code"), "pin: commit names both engines");
+  policy(["claude-code"]);
+  const rp = json("cycle", id3);
+  ok(rp.did === "waiting" && /asks for Codex, but the model policy doesn't allow Codex/.test(rp.reason), `pin not allowed → waits (${rp.reason})`);
+  policy(["local"]);
+  ok(/doesn't allow Claude Code or Codex/.test(json("cycle", id2).reason || ""), "policy without either engine → waits");
+  policy(["codex"]); process.env.STUB_CODEX_LOGGED_OUT = "1";
+  ok(/no engine the model policy allows for jobs is available.*Codex isn't signed in/.test(json("cycle", id2).reason || ""), "Codex signed out → waits, never falls back to Claude Code");
+  delete process.env.STUB_CODEX_LOGGED_OUT;
+  fs.writeFileSync(path.join(d3, ".loop", "loop.json"), JSON.stringify({ baseBranch: "main", autonomy: 2, engine: "gpt" }));
+  ok(/must be "claude-code" or "codex"/.test(json("cycle", id3).reason || ""), "bad engine pin → waits");
+
+  // d. Codex fix round: fresh run with the original task restated (no resume)
+  policy(["codex"]);
+  const { id: id4 } = setup("codex-fix");
+  json("add", id4, "Make greet say hello", "--detail", "return hello please");
+  scen("checksfail"); json("cycle", id4);
+  const f1 = lastOf("fix-1");
+  ok(f1?.engine === "codex" && f1.prompt.includes("return hello please") && f1.prompt.includes("checks failed") && flag(f1.args, "-s") === "workspace-write" && items(id4)[0].status === "ready", "codex fix round: fresh sandboxed run with the task restated");
+  scen("");
+  process.env.CC_LOOP_SKIP_POLICY = "1";
+}
+
 try { fs.rmSync(path.join(os.homedir(), "cc-loop-escape.txt"), { force: true }); } catch {}
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`${pass}/${pass + failN} passed`);
