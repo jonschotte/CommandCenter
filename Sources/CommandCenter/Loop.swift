@@ -30,6 +30,13 @@ struct LoopProject: Identifiable, Equatable {
     let proposed: Int
     let kept: Int
     let nextCycleAt: Date?
+    /// Engines the last step chose (Chief's model policy, or a loop.json pin): "claude-code" | "codex"; nil before the first step.
+    let buildEngine: String?
+    let reviewEngine: String?
+    let buildModel: String?
+    let reviewModel: String?
+    let codexRunsToday: Int
+    let codexTokensToday: Int
 
     init(_ j: CCJSON) {
         id = j["id"] as? String ?? ""
@@ -52,7 +59,24 @@ struct LoopProject: Identifiable, Equatable {
         proposed = (c["proposed"] as? NSNumber)?.intValue ?? 0
         kept = (c["kept"] as? NSNumber)?.intValue ?? 0
         nextCycleAt = (j["nextCycleAt"] as? String).flatMap { ISO8601DateFormatter.loop.date(from: $0) }
+        let e = j["engines"] as? CCJSON ?? [:]
+        buildEngine = e["build"] as? String
+        reviewEngine = e["review"] as? String
+        buildModel = e["buildModel"] as? String
+        reviewModel = e["reviewModel"] as? String
+        codexRunsToday = (j["codexRunsToday"] as? NSNumber)?.intValue ?? 0
+        codexTokensToday = (j["codexTokensToday"] as? NSNumber)?.intValue ?? 0
     }
+
+    static func engineName(_ e: String?) -> String { e == "codex" ? "Codex" : e == "claude-code" ? "Claude Code" : (e ?? "") }
+    /// "Built by Codex (gpt-…) · reviewed by Claude Code", or nil before the loop has picked.
+    var enginesLine: String? {
+        guard let b = buildEngine else { return nil }
+        func label(_ e: String, _ m: String?) -> String { Self.engineName(e) + (m.map { " (\($0))" } ?? "") }
+        let r = reviewEngine ?? b
+        return r == b && reviewModel == buildModel ? "Engine: \(label(b, buildModel))" : "Builds with \(label(b, buildModel)) · reviews with \(label(r, reviewModel))"
+    }
+    var usesCodex: Bool { buildEngine == "codex" || reviewEngine == "codex" }
 
     /// Things worth a look (none of them block the loop except questions it asked).
     var toLookAt: Int { ready + needsYou + proposed + kept }
@@ -668,6 +692,7 @@ struct LoopProjectView: View {
 
     @ViewBuilder private func explainer(_ p: LoopProject) -> some View {
         let budget = (settings["dailyBudgetUSD"] as? NSNumber)?.doubleValue ?? 0
+        let codexRuns = (settings["dailyCodexRuns"] as? NSNumber)?.intValue
         VStack(alignment: .leading, spacing: 4) {
             if continuous {
                 Text("The loop keeps improving \(p.name) on its own. It takes the next idea, builds it in a private copy, tests it, gets an independent review, then adds it to **the loop's version** and moves on. Look at changes whenever you like; anything you haven't looked at is kept after \(windowHours)h. Your own branches are never touched.")
@@ -675,6 +700,11 @@ struct LoopProjectView: View {
                 Text("The loop takes the next approved idea, builds it in a private copy, tests it and gets an independent review. Each finished change waits for you below.")
             }
             Text(String(format: "Spent today: $%.2f of $%.0f · building on %@", p.spendToday, budget, base)).foregroundStyle(.tertiary)
+            Text([p.enginesLine ?? "Engine: whichever Chief's model policy allows for jobs (picked at the next step)",
+                  p.usesCodex ? "Codex today: \(p.codexRunsToday)\(codexRuns.map { " of \($0)" } ?? "") runs, \(p.codexTokensToday.formatted()) tokens (ChatGPT plan, no dollar cost)" : nil]
+                .compactMap { $0 }.joined(separator: " · "))
+                .foregroundStyle(.tertiary)
+                .help("Chief's model policy (area Scheduled jobs) decides between Claude Code and Codex. Pin one with \"engine\" (and \"reviewEngine\") in .loop/loop.json; a pin the policy doesn't allow makes the loop wait.")
         }
         .font(.callout).foregroundStyle(.secondary)
     }
