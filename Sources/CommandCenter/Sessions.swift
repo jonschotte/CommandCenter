@@ -94,6 +94,10 @@ struct LaunchSpec: Codable {
     var model: String          // claude model alias / local model path / ""
     var modelLabel: String     // human readable
     var command: String        // shell command to run ("" = plain shell)
+    /// The task it's on: your latest prompt, shortened. Shown under the name; kept across restarts.
+    var task: String? = nil
+    /// "Name follows task": the name changes to each new prompt. Off unless you turn it on.
+    var followTask: Bool? = nil
 }
 
 /// On-disk record of a running session so it can be reattached after the app restarts.
@@ -198,6 +202,10 @@ final class Session: ObservableObject, Identifiable {
     /// State reported by Claude Code's hooks (nil until the first event arrives).
     @Published var claudeState: ClaudeState?
     @Published var claudeMessage: String = ""
+    /// What Claude is doing this moment, from its tool hooks ("Editing Sessions.swift").
+    @Published var nowLine: String = ""
+    /// The step it's on, from its to-do list (the in-progress item).
+    @Published var step: String = ""
 
     private var burstStart: Date?
 
@@ -297,15 +305,72 @@ final class Session: ObservableObject, Identifiable {
     func applyHook(_ state: ClaudeState, message: String) {
         claudeState = state == .ended ? nil : state
         claudeMessage = message
+        if state != .working { nowLine = "" }
+        if state == .ended { step = "" }
     }
 
-    /// A name the user typed in (sidebar "Rename…"). Kept across app restarts.
+    private func persist() {
+        if persistent { SessionVault.save(SessionRecord(id: id, spec: spec, started: started)) }
+    }
+
+    /// A name the user typed in (sidebar "Rename…"). Kept across app restarts. Turns off "Name follows task".
     func rename(to name: String) {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !n.isEmpty, n != spec.name else { return }
+        guard !n.isEmpty, n != spec.name || spec.followTask == true else { return }
         objectWillChange.send()
         spec.name = n
-        if persistent { SessionVault.save(SessionRecord(id: id, spec: spec, started: started)) }
+        spec.followTask = nil
+        persist()
+    }
+
+    var followsTask: Bool { spec.followTask == true }
+
+    func setFollowTask(_ on: Bool) {
+        objectWillChange.send()
+        spec.followTask = on ? true : nil
+        if on, let t = spec.task { spec.name = t }
+        persist()
+    }
+
+    /// A new prompt: it becomes the task line, and the name too when "Name follows task" is on.
+    func noteTask(_ prompt: String) {
+        guard let t = Self.title(fromPrompt: prompt, limit: 80) else { return }
+        objectWillChange.send()
+        spec.task = t
+        nowLine = ""
+        step = ""
+        if followsTask, let short = Self.title(fromPrompt: prompt) { spec.name = short }
+        persist()
+    }
+
+    /// The line under the name: what it's doing now, what it needs, or what the task is.
+    var subline: String {
+        let task = spec.task ?? ""
+        switch activity {
+        case .needsYou:
+            return claudeMessage.isEmpty ? "Needs your permission" : "Needs you: " + claudeMessage
+        case .working:
+            if !nowLine.isEmpty { return nowLine }
+            if !step.isEmpty { return step }
+            if !task.isEmpty { return task }
+        case .yourTurn:
+            if !task.isEmpty { return "Your turn · " + task }
+        case .exited:
+            return "Exited" + (task.isEmpty ? "" : " · " + task)
+        case .idle:
+            if !task.isEmpty { return task }
+        }
+        return spec.modelLabel.isEmpty ? abbreviatePath(currentDirectory) : spec.modelLabel
+    }
+
+    /// Everything known about what it's doing, for the row's tooltip.
+    var activitySummary: String {
+        var parts: [String] = []
+        if let t = spec.task, !t.isEmpty { parts.append("Task: " + t) }
+        if !step.isEmpty { parts.append("Step: " + step) }
+        if !nowLine.isEmpty { parts.append("Now: " + nowLine) }
+        parts.append(abbreviatePath(currentDirectory) + (spec.modelLabel.isEmpty ? "" : " · " + spec.modelLabel))
+        return parts.joined(separator: "\n")
     }
 
     /// A session still named after its folder (the default) takes its name from the first real prompt,
@@ -315,17 +380,17 @@ final class Session: ObservableObject, Identifiable {
               let title = Self.title(fromPrompt: prompt) else { return }
         objectWillChange.send()
         spec.name = title
-        if persistent { SessionVault.save(SessionRecord(id: id, spec: spec, started: started)) }
+        persist()
     }
 
-    static func title(fromPrompt prompt: String) -> String? {
+    static func title(fromPrompt prompt: String, limit: Int = 40) -> String? {
         let line = prompt.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty } ?? ""
         // Slash commands and shell escapes say little about the task; wait for a real prompt.
         guard !line.isEmpty, !line.hasPrefix("/"), !line.hasPrefix("!") else { return nil }
         let words = line.split(separator: " ").joined(separator: " ")
-        return words.count <= 40 ? words : String(words.prefix(39)).trimmingCharacters(in: .whitespaces) + "…"
+        return words.count <= limit ? words : String(words.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…"
     }
 }
 

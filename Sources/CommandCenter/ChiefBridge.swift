@@ -210,6 +210,10 @@ final class CommandCenterControlServer {
         ]
         if !s.spec.modelLabel.isEmpty { r["model"] = s.spec.modelLabel }
         if !s.claudeMessage.isEmpty { r["message"] = s.claudeMessage }
+        if let t = s.spec.task, !t.isEmpty { r["task"] = t }
+        if !s.step.isEmpty { r["step"] = s.step }
+        if !s.nowLine.isEmpty { r["now"] = s.nowLine }
+        r["subline"] = s.subline
         if let g = GroupStore.shared.group(for: GroupKey.of(s)) { r["group"] = g.name }
         return r
     }

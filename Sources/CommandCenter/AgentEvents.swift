@@ -21,6 +21,8 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
 
     /// Status for agents running outside the app, keyed by their PID.
     @Published var external: [pid_t: (ClaudeState, String)] = [:]
+    /// What agents running outside the app are doing now (from their tool hooks), keyed by PID.
+    @Published var externalNow: [pid_t: String] = [:]
     @Published var globalHooksInstalled = false
     @Published var notifyOnDone: Bool = UserDefaults.standard.object(forKey: "notifyOnDone") as? Bool ?? true {
         didSet { UserDefaults.standard.set(notifyOnDone, forKey: "notifyOnDone") }
@@ -41,7 +43,7 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
     static let settingsFile = base + "/hooks/cc-settings.json"
     static let eventsFile = base + "/events.jsonl"
     static let claudeSettings = (NSHomeDirectory() as NSString).appendingPathComponent(".claude/settings.json")
-    static let hookEvents = ["UserPromptSubmit", "PostToolUse", "Notification", "Stop", "SessionStart", "SessionEnd"]
+    static let hookEvents = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "SessionStart", "SessionEnd"]
 
     /// Extra `claude` flag for in-app sessions, unless hooks are already installed globally.
     static var settingsFlag: String? {
@@ -179,7 +181,7 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         let message = (e["message"] as? String) ?? ""
         let state: ClaudeState
         switch name {
-        case "UserPromptSubmit", "PostToolUse": state = .working
+        case "UserPromptSubmit", "PreToolUse", "PostToolUse": state = .working
         case "Notification":
             let type = (e["notification_type"] as? String) ?? ""
             state = (type.contains("permission") || message.lowercased().contains("permission")) ? .needsPermission : .waiting
@@ -189,14 +191,22 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         default: return
         }
         let cwd = (e["cwd"] as? String) ?? ""
+        let toolName = e["tool_name"] as? String
+        let toolInput = e["tool_input"] as? [String: Any] ?? [:]
+        // PreToolUse says what's starting; PostToolUse is the fallback where only it is installed.
+        let now = toolName.flatMap { Self.describe(tool: $0, input: toolInput) }
+        let step = toolName == "TodoWrite" ? Self.currentStep(toolInput) : nil
 
         // In-app session?
         if let ccID = obj["cc"] as? String, !ccID.isEmpty, let uuid = UUID(uuidString: ccID),
            let s = sessions?.session(uuid) {
             let previous = s.claudeState
             s.applyHook(state, message: message)
+            if let now { s.nowLine = now }
+            if let step { s.step = step }
             if name == "UserPromptSubmit", let prompt = e["prompt"] as? String {
                 s.adoptNameFromPrompt(prompt)
+                s.noteTask(prompt)
                 sessions?.objectWillChange.send()
             }
             if state != previous { maybeNotify(state: state, title: s.name, message: message, sessionID: uuid, pid: nil) }
@@ -211,10 +221,60 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         guard let agent = scanner?.agents.first(where: { candidates.contains($0.pid) }) else { return }
         let previous = external[agent.pid]?.0
         if state == .ended { external[agent.pid] = nil } else { external[agent.pid] = (state, message) }
+        if let now, state == .working { externalNow[agent.pid] = now }
+        else if state != .working || name == "UserPromptSubmit" { externalNow[agent.pid] = nil }
         if state != previous {
             let title = (cwd as NSString).lastPathComponent.isEmpty ? agent.name : (cwd as NSString).lastPathComponent
             maybeNotify(state: state, title: title + " · " + agent.host, message: message, sessionID: nil, pid: agent.pid)
         }
+    }
+
+    // MARK: Describing tool calls
+
+    /// A short, plain description of a tool call: "Editing Sessions.swift", "Running ./build.sh".
+    static func describe(tool: String, input: [String: Any]) -> String? {
+        func str(_ k: String) -> String { (input[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        func file(_ k: String = "file_path") -> String {
+            let f = (str(k) as NSString).lastPathComponent
+            return f.isEmpty ? "a file" : f
+        }
+        let line: String
+        switch tool {
+        case "Edit", "MultiEdit": line = "Editing " + file()
+        case "Write": line = "Writing " + file()
+        case "Read": line = "Reading " + file()
+        case "NotebookEdit": line = "Editing " + file("notebook_path")
+        case "Bash":
+            let d = str("description")
+            let c = str("command").split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            line = d.isEmpty ? "Running " + c : d
+        case "Grep": line = "Searching for “" + str("pattern") + "”"
+        case "Glob": line = "Finding " + str("pattern")
+        case "WebFetch": line = "Reading " + (URL(string: str("url"))?.host ?? "a web page")
+        case "WebSearch": line = "Searching the web: " + str("query")
+        case "Task", "Agent":
+            let d = str("description")
+            line = d.isEmpty ? "Working with a subagent" : "Subagent: " + d
+        case "TodoWrite": return nil // shown as the step instead
+        case "TodoRead", "BashOutput", "KillShell", "ExitPlanMode", "ToolSearch": return nil
+        default:
+            if tool.hasPrefix("mcp__") {
+                let parts = tool.dropFirst(5).components(separatedBy: "__")
+                let server = parts.first ?? "", t = parts.dropFirst().joined(separator: " ")
+                line = "Using " + server.replacingOccurrences(of: "_", with: " ") + (t.isEmpty ? "" : " · " + t.replacingOccurrences(of: "_", with: " "))
+            } else {
+                line = "Using " + tool
+            }
+        }
+        let flat = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return flat.count <= 80 ? flat : String(flat.prefix(79)) + "…"
+    }
+
+    /// The in-progress item of a TodoWrite list ("Adding the sub-line"), or "" when none is.
+    static func currentStep(_ input: [String: Any]) -> String {
+        let todos = input["todos"] as? [[String: Any]] ?? []
+        guard let t = todos.first(where: { ($0["status"] as? String) == "in_progress" }) else { return "" }
+        return (t["activeForm"] as? String) ?? (t["content"] as? String) ?? ""
     }
 
     private func maybeNotify(state: ClaudeState, title: String, message: String, sessionID: UUID?, pid: pid_t?) {

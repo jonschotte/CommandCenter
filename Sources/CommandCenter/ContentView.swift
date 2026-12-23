@@ -24,6 +24,7 @@ struct ContentView: View {
             .contextMenu {
                 if let url = loop.previewURL(for: s) { Button("Open Preview in Browser") { NSWorkspace.shared.open(url) } }
                 Button("Rename…") { groups.renamingSession = s.id }
+                FollowTaskToggle(session: s)
                 Button("Restart") { store.restart(s) }
                 Button("Reveal in Finder") { reveal(s.currentDirectory) }
                 GroupMenu(key: GroupKey.of(s))
@@ -306,7 +307,8 @@ struct ExternalRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text((agent.cwd as NSString).lastPathComponent.isEmpty ? agent.name : (agent.cwd as NSString).lastPathComponent)
                     .lineLimit(1)
-                Text("\(agent.name) · \(agent.host) · \(agent.tty)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(events.externalNow[agent.pid] ?? "\(agent.name) · \(agent.host) · \(agent.tty)")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
             if TerminalBridge.host(for: agent.host) == nil {
@@ -363,8 +365,9 @@ struct SessionRow: View {
                 }
             VStack(alignment: .leading, spacing: 1) {
                 Text(session.name).lineLimit(1)
-                Text(session.spec.modelLabel.isEmpty ? abbreviatePath(session.currentDirectory) : session.spec.modelLabel)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(session.subline)
+                    .font(.caption).foregroundStyle(session.activity == .needsYou ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    .lineLimit(1).truncationMode(.tail)
             }
             Spacer(minLength: 0)
             if session.needsAttention {
@@ -373,6 +376,15 @@ struct SessionRow: View {
             RowCloseButton(help: "Close session") { SessionStore.shared?.requestClose(session) }
         }
         .padding(.vertical, 2)
+        .help(session.activitySummary)
+    }
+}
+
+/// Context-menu toggle: when on, the session's name changes to each new prompt.
+struct FollowTaskToggle: View {
+    @ObservedObject var session: Session
+    var body: some View {
+        Toggle("Name Follows Task", isOn: Binding(get: { session.followsTask }, set: { session.setFollowTask($0) }))
     }
 }
 
@@ -452,6 +464,14 @@ struct SessionDetailView: View {
                         if !session.title.isEmpty { Text("· \(session.title)").lineLimit(1) }
                     }
                     .font(.caption).foregroundStyle(.secondary)
+                    if let task = session.spec.task, !task.isEmpty {
+                        HStack(spacing: 6) {
+                            Text(task).lineLimit(1).truncationMode(.tail)
+                            if !session.step.isEmpty { Text("· " + session.step).lineLimit(1) }
+                            if !session.nowLine.isEmpty { Text("· " + session.nowLine).foregroundStyle(.tertiary).lineLimit(1) }
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 8)
                 StatText(label: "CPU", value: String(format: "%.0f%%", session.cpu))

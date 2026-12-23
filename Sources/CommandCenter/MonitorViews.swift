@@ -245,7 +245,7 @@ struct SessionTile: View {
                 IconBadge(symbol: session.spec.kind.symbol, color: Theme.identity(GroupKey.of(session)))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(session.name).font(.headline).lineLimit(1)
-                    Text(abbreviatePath(session.currentDirectory)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Text(session.subline).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                 }
                 Spacer(minLength: 4)
                 StatusPill(activity: session.activity)
@@ -272,6 +272,7 @@ struct SessionTile: View {
         .contextMenu {
             Button("Open") { store.selection = .session(session.id) }
             Button("Rename…") { GroupStore.shared.renamingSession = session.id }
+            FollowTaskToggle(session: session)
             Button("Restart") { store.restart(session) }
             Button("Reveal in Finder") { reveal(session.currentDirectory) }
             GroupMenu(key: GroupKey.of(session))
@@ -303,7 +304,9 @@ struct AgentTile: View {
                 Spacer(minLength: 4)
                 StatusPill(activity: activity)
             }
-            if let msg = events.external[agent.pid]?.1, !msg.isEmpty {
+            if let now = events.externalNow[agent.pid] {
+                Text(now).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            } else if let msg = events.external[agent.pid]?.1, !msg.isEmpty {
                 Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             HStack(spacing: 12) {
