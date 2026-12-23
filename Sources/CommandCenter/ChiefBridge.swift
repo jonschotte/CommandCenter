@@ -304,13 +304,20 @@ final class CommandCenterControlServer {
                 if let m = p["model"] as? String, !m.isEmpty { cmd += " --model " + shellQuote(m) }
                 spec = LaunchSpec(name: name, directory: folder, kind: .claude, model: p["model"] as? String ?? "",
                                   modelLabel: p["model"] as? String ?? "", command: cmd)
+            case "codex":
+                guard Codex.installed else { throw CCFailure(code: "not_installed", message: "Codex isn't installed (it comes with the ChatGPT app)") }
+                let m = p["model"] as? String ?? ""
+                spec = LaunchSpec(name: name, directory: folder, kind: .codex, model: m,
+                                  modelLabel: m.isEmpty ? "Codex" : "Codex · " + Codex.displayName(m),
+                                  command: Codex.command(model: m, sandbox: p["sandbox"] as? String ?? "",
+                                                         approval: p["approval"] as? String ?? "", resume: nil, extra: ""))
             case "shell":
                 spec = LaunchSpec(name: name, directory: folder, kind: .shell, model: "", modelLabel: "", command: "")
             case "command":
                 guard let c = p["command"] as? String, !c.isEmpty else { throw CCFailure(code: "bad_request", message: "command required") }
                 spec = LaunchSpec(name: name, directory: folder, kind: .custom, model: "", modelLabel: "", command: c)
             default:
-                throw CCFailure(code: "bad_request", message: "kind must be shell, claude or command")
+                throw CCFailure(code: "bad_request", message: "kind must be shell, claude, codex or command")
             }
             let previous = st.selection
             let s = st.launch(spec)

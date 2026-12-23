@@ -23,6 +23,8 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
     @Published var external: [pid_t: (ClaudeState, String)] = [:]
     /// What agents running outside the app are doing now (from their tool hooks), keyed by PID.
     @Published var externalNow: [pid_t: String] = [:]
+    /// Codex/Claude session ids of outside agents (from hook payloads), for Move Here.
+    var externalSessionID: [pid_t: String] = [:]
     @Published var globalHooksInstalled = false
     @Published var notifyOnDone: Bool = UserDefaults.standard.object(forKey: "notifyOnDone") as? Bool ?? true {
         didSet { UserDefaults.standard.set(notifyOnDone, forKey: "notifyOnDone") }
@@ -178,13 +180,15 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
 
     private func handle(_ obj: [String: Any]) {
         guard let e = obj["e"] as? [String: Any], let name = e["hook_event_name"] as? String else { return }
-        let message = (e["message"] as? String) ?? ""
+        var message = (e["message"] as? String) ?? ""
         let state: ClaudeState
         switch name {
         case "UserPromptSubmit", "PreToolUse", "PostToolUse": state = .working
         case "Notification":
             let type = (e["notification_type"] as? String) ?? ""
             state = (type.contains("permission") || message.lowercased().contains("permission")) ? .needsPermission : .waiting
+        case "PermissionRequest": // Codex's approval prompt
+            state = .needsPermission
         case "Stop": state = .done
         case "SessionStart": state = .done
         case "SessionEnd": state = .ended
@@ -194,12 +198,19 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         let toolName = e["tool_name"] as? String
         let toolInput = e["tool_input"] as? [String: Any] ?? [:]
         // PreToolUse says what's starting; PostToolUse is the fallback where only it is installed.
-        let now = toolName.flatMap { Self.describe(tool: $0, input: toolInput) }
-        let step = toolName == "TodoWrite" ? Self.currentStep(toolInput) : nil
+        let now = name == "PermissionRequest" ? nil : toolName.flatMap { Self.describe(tool: $0, input: toolInput) }
+        let step = toolName == "TodoWrite" ? Self.currentStep(toolInput) : toolName == "update_plan" ? Codex.currentStep(toolInput) : nil
+        if name == "PermissionRequest" {
+            let d = (toolInput["description"] as? String) ?? toolName.flatMap { Self.describe(tool: $0, input: toolInput) } ?? ""
+            message = d.isEmpty ? "Codex needs your approval." : "Approve: " + d
+        }
 
         // In-app session?
-        if let ccID = obj["cc"] as? String, !ccID.isEmpty, let uuid = UUID(uuidString: ccID),
-           let s = sessions?.session(uuid) {
+        let candidates = [obj["ppid"], obj["gppid"]].compactMap { ($0 as? NSNumber)?.int32Value }
+        let ccSession = (obj["cc"] as? String).flatMap { UUID(uuidString: $0) }.flatMap { sessions?.session($0) }
+        // If the agent didn't pass our environment on to its hooks, find the session by its process tree.
+        if let s = ccSession ?? sessionOwning(candidates) {
+            let uuid = s.id
             let previous = s.claudeState
             s.applyHook(state, message: message)
             if let now { s.nowLine = now }
@@ -209,7 +220,8 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
                 s.noteTask(prompt)
                 sessions?.objectWillChange.send()
             }
-            if state != previous { maybeNotify(state: state, title: s.name, message: message, sessionID: uuid, pid: nil) }
+            if state != previous { maybeNotify(state: state, title: s.name, message: message, sessionID: uuid, pid: nil,
+                                               agent: s.spec.kind == .codex ? "Codex" : "Claude") }
             if state == .needsPermission || state == .done, sessions?.selection != .session(uuid) || !NSApp.isActive {
                 if name != "SessionStart" { s.needsAttention = true; sessions?.updateBadge() }
             }
@@ -217,15 +229,16 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         }
 
         // External agent: match the hook's parent/grandparent PID to a detected agent.
-        let candidates = [obj["ppid"], obj["gppid"]].compactMap { ($0 as? NSNumber)?.int32Value }
         guard let agent = scanner?.agents.first(where: { candidates.contains($0.pid) }) else { return }
         let previous = external[agent.pid]?.0
         if state == .ended { external[agent.pid] = nil } else { external[agent.pid] = (state, message) }
+        if let sid = e["session_id"] as? String, !sid.isEmpty { externalSessionID[agent.pid] = state == .ended ? nil : sid }
         if let now, state == .working { externalNow[agent.pid] = now }
         else if state != .working || name == "UserPromptSubmit" { externalNow[agent.pid] = nil }
         if state != previous {
             let title = (cwd as NSString).lastPathComponent.isEmpty ? agent.name : (cwd as NSString).lastPathComponent
-            maybeNotify(state: state, title: title + " · " + agent.host, message: message, sessionID: nil, pid: agent.pid)
+            maybeNotify(state: state, title: title + " · " + agent.host, message: message, sessionID: nil, pid: agent.pid,
+                        agent: agent.name == "codex" ? "Codex" : "Claude")
         }
     }
 
@@ -244,10 +257,21 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         case "Write": line = "Writing " + file()
         case "Read": line = "Reading " + file()
         case "NotebookEdit": line = "Editing " + file("notebook_path")
-        case "Bash":
+        case "Bash", "shell", "local_shell", "exec_command":
             let d = str("description")
-            let c = str("command").split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            // Codex may send the command as an argv array (["bash", "-lc", "ls"]); show its last part.
+            let raw = (input["command"] as? [String])?.last ?? (input["cmd"] as? String) ?? str("command")
+            if tool == "Bash", raw.contains("*** Begin Patch") {
+                let files = Codex.patchFiles(raw)
+                line = files.isEmpty ? "Editing files" : "Editing " + files.prefix(3).joined(separator: ", ")
+                break
+            }
+            let c = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
             line = d.isEmpty ? "Running " + c : d
+        case "apply_patch":
+            let files = Codex.patchFiles((input["command"] as? [String])?.last ?? str("command") + str("input") + str("patch"))
+            line = files.isEmpty ? "Editing files" : "Editing " + files.prefix(3).joined(separator: ", ")
+        case "update_plan": return nil // shown as the step instead
         case "Grep": line = "Searching for “" + str("pattern") + "”"
         case "Glob": line = "Finding " + str("pattern")
         case "WebFetch": line = "Reading " + (URL(string: str("url"))?.host ?? "a web page")
@@ -277,15 +301,27 @@ final class AgentEvents: NSObject, ObservableObject, UNUserNotificationCenterDel
         return (t["activeForm"] as? String) ?? (t["content"] as? String) ?? ""
     }
 
-    private func maybeNotify(state: ClaudeState, title: String, message: String, sessionID: UUID?, pid: pid_t?) {
+    /// The in-app session whose process tree holds one of these PIDs.
+    private func sessionOwning(_ pids: [pid_t]) -> Session? {
+        guard !pids.isEmpty, let scanner, let sessions else { return nil }
+        return sessions.sessions.first { s in
+            let roots = [s.rootPid, s.pid].filter { $0 > 0 }
+            guard !roots.isEmpty else { return false }
+            var tree = Set(roots)
+            for r in roots { tree.formUnion(scanner.descendants(of: r)) }
+            return pids.contains { tree.contains($0) }
+        }
+    }
+
+    private func maybeNotify(state: ClaudeState, title: String, message: String, sessionID: UUID?, pid: pid_t?, agent: String = "Claude") {
         let body: String
         switch state {
         case .needsPermission:
             guard notifyOnPermission else { return }
-            body = message.isEmpty ? "Claude needs your permission to continue." : message
+            body = message.isEmpty ? "\(agent) needs your permission to continue." : message
         case .done:
             guard notifyOnDone else { return }
-            body = "Claude finished and is waiting for you."
+            body = "\(agent) finished and is waiting for you."
         default: return
         }
         // Don't notify about the session you're looking at.

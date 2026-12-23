@@ -4,6 +4,7 @@ import SwiftTerm
 
 enum AgentKind: String, CaseIterable, Identifiable, Codable {
     case claude = "Claude Code"
+    case codex = "Codex"
     case local = "Local Model"
     case shell = "Shell"
     case custom = "Custom Command"
@@ -11,6 +12,7 @@ enum AgentKind: String, CaseIterable, Identifiable, Codable {
     var symbol: String {
         switch self {
         case .claude: return "sparkles"
+        case .codex: return "hexagon"
         case .local: return "cpu"
         case .shell: return "terminal"
         case .custom: return "chevron.left.forwardslash.chevron.right"
@@ -292,6 +294,8 @@ final class Session: ObservableObject, Identifiable {
             // buffer instead of Claude's history. If Claude has since exited, the replay contains the codes
             // that turn these back off.
             if restored && spec.kind == .claude { terminal.feed(text: ClaudeModes.fullScreen + ClaudeModes.bracketedPaste) }
+            // Codex's TUI also runs full screen (it has --no-alt-screen to opt out). Mouse modes unverified, so only these.
+            if restored && spec.kind == .codex { terminal.feed(text: "\u{1B}[?1049h" + ClaudeModes.bracketedPaste) }
             if !restored { SessionVault.save(SessionRecord(id: id, spec: spec, started: started)) }
             let args = restored ? ["open", sock] : ["open", sock, "--"] + shellArgs
             terminal.startProcess(executable: keeper, args: args, environment: envList, execName: nil,
@@ -504,6 +508,17 @@ final class SessionStore: NSObject, ObservableObject, LocalProcessTerminalViewDe
             if let r = a.args.range(of: #"--model[ =](\S+)"#, options: .regularExpression) {
                 command += " " + a.args[r].replacingOccurrences(of: "=", with: " ")
             }
+        } else if a.name == "codex" {
+            kind = .codex
+            // The hooks report Codex's session id; without it, open Codex's own picker rather than guess.
+            let id = AgentEvents.shared?.externalSessionID[a.pid] ?? ""
+            var model = ""
+            if let r = a.args.range(of: #"(-m|--model)[ =](\S+)"#, options: .regularExpression) {
+                model = String(a.args[r]).replacingOccurrences(of: "--model", with: "").replacingOccurrences(of: "-m", with: "")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " ="))
+            }
+            command = Codex.command(model: model, sandbox: "", approval: "", resume: id, extra: "")
+            if id.isEmpty { command = command.replacingOccurrences(of: " resume --last", with: " resume") }
         } else if !a.args.isEmpty {
             kind = .custom
             command = a.args

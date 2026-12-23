@@ -546,6 +546,11 @@ struct NewSessionSheet: View {
     @State private var extraArgs = ""
     @State private var localModelPath = ""
     @State private var customCommand = ""
+    @State private var codexModel = ""
+    @State private var customCodexModel = ""
+    @State private var codexSandbox = ""
+    @State private var codexApproval = ""
+    @State private var codexModels: [Codex.Model] = []
 
     static let claudeModels: [(String, String)] = [
         ("", "Default"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"), ("custom", "Other…"),
@@ -591,6 +596,29 @@ struct NewSessionSheet: View {
                         Toggle("Continue the most recent conversation in this folder", isOn: $continueLast)
                         Toggle("Skip permission prompts (--dangerously-skip-permissions)", isOn: $skipPermissions)
                         TextField("Extra arguments", text: $extraArgs, prompt: Text("optional, e.g. --verbose"))
+                    case .codex:
+                        if !Codex.installed {
+                            Label("Codex isn't installed. It comes with the ChatGPT app.", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                        }
+                        Picker("Model", selection: $codexModel) {
+                            Text("Default").tag("")
+                            ForEach(codexModels, id: \.slug) { Text($0.name).tag($0.slug) }
+                            Text("Other…").tag("custom")
+                        }
+                        if codexModel == "custom" {
+                            TextField("Model ID", text: $customCodexModel, prompt: Text("e.g. gpt-6.2-sol"))
+                        }
+                        Picker("Sandbox", selection: $codexSandbox) {
+                            ForEach(Codex.sandboxes, id: \.0) { Text($0.1).tag($0.0) }
+                        }
+                        Picker("Approvals", selection: $codexApproval) {
+                            ForEach(Codex.approvals, id: \.0) { Text($0.1).tag($0.0) }
+                        }
+                        Toggle("Continue the most recent conversation (codex resume --last)", isOn: $continueLast)
+                        TextField("Extra arguments", text: $extraArgs, prompt: Text("optional, e.g. --search"))
+                        Text("Uses your ChatGPT sign-in. Status and the live sub-line need Codex's hooks, which you approve once with /hooks inside Codex.")
+                            .font(.caption).foregroundStyle(.secondary)
                     case .local:
                         if !models.engineInstalled {
                             Label("The MLX engine isn't installed yet. Install it from Models & Server.", systemImage: "exclamationmark.triangle")
@@ -635,10 +663,13 @@ struct NewSessionSheet: View {
         guard !directory.isEmpty, FileManager.default.fileExists(atPath: directory) else { return false }
         switch kind {
         case .local: return !localModelPath.isEmpty
+        case .codex: return Codex.installed && (codexModel != "custom" || !customCodexModel.trimmingCharacters(in: .whitespaces).isEmpty)
         case .custom: return !customCommand.trimmingCharacters(in: .whitespaces).isEmpty
         default: return true
         }
     }
+
+    private var codexModelID: String { codexModel == "custom" ? customCodexModel.trimmingCharacters(in: .whitespaces) : codexModel }
 
     private var claudeModelID: String { claudeModel == "custom" ? customClaudeModel.trimmingCharacters(in: .whitespaces) : claudeModel }
 
@@ -651,6 +682,9 @@ struct NewSessionSheet: View {
             if skipPermissions { parts.append("--dangerously-skip-permissions") }
             if !extraArgs.isEmpty { parts.append(extraArgs) }
             return parts.joined(separator: " ")
+        case .codex:
+            return Codex.command(model: codexModelID, sandbox: codexSandbox, approval: codexApproval,
+                                 resume: continueLast ? "" : nil, extra: extraArgs)
         case .local:
             guard !localModelPath.isEmpty else { return "" }
             let bin = ModelManager.venvBin + "/mlx_lm.chat"
@@ -665,6 +699,8 @@ struct NewSessionSheet: View {
         case .claude:
             if claudeModelID.isEmpty { return "Claude" }
             return "Claude · " + (Self.claudeModels.first { $0.0 == claudeModelID }?.1 ?? claudeModelID)
+        case .codex:
+            return codexModelID.isEmpty ? "Codex" : "Codex · " + (codexModels.first { $0.slug == codexModelID }?.name ?? codexModelID)
         case .local:
             return chatModels.first { $0.path == localModelPath }?.name.components(separatedBy: "/").last ?? "Local"
         case .shell: return ""
@@ -690,11 +726,13 @@ struct NewSessionSheet: View {
 
     private func applyPreset() {
         if localModelPath.isEmpty { localModelPath = chatModels.first?.path ?? "" }
+        codexModels = Codex.models()
         if let p = preset {
             setDirectory(p.directory)
             kind = p.kind
             if p.kind == .custom { customCommand = p.command }
             if p.kind == .claude && p.command.contains("--continue") { continueLast = true }
+            if p.kind == .codex && p.command.contains(" resume") { continueLast = true }
             if !p.name.isEmpty { name = p.name }
         } else if directory.isEmpty {
             setDirectory(store.recentDirectories.first ?? store.defaultProjectsDirectory)
@@ -708,7 +746,7 @@ struct NewSessionSheet: View {
             command = "echo 'MLX engine not installed — open Models & Server and click Install Engine.'"
         }
         store.launch(LaunchSpec(name: finalName, directory: directory, kind: kind,
-                                model: kind == .claude ? claudeModelID : localModelPath,
+                                model: kind == .claude ? claudeModelID : kind == .codex ? codexModelID : localModelPath,
                                 modelLabel: modelLabel(), command: command))
         dismiss()
     }
